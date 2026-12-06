@@ -1403,12 +1403,22 @@ function rmFastestStops(classification, pitStops, lapRows, redPeriods){
     const t = lapTime[`${num}|${lap}`];
     return t != null && redPeriods.some(p => t >= p.start - 600000 && t <= (p.end || p.start) + 600000);
   };
+  // Red Mist's pit duration is sometimes far too short (COTA Sat: #928's
+  // lap-69 driver change read 5s while the lap took 6:11; its lap-133 stop
+  // 15s). A stop under 30% of the class's typical stop can't happen at
+  // pit-lane speed — same "impossibly short" rule as Red Mist Desk's data
+  // check — so it can't be a fastest stop. 15s stays the absolute floor.
+  const gtoMs = pitStops
+    .filter(s => clsByNum[s.car_number]?.resultClass === "GTO" && !inRed(s.car_number, s.lap_number))
+    .map(s => Number(s.pit_duration_ms)).filter(ms => ms >= RM_MIN_PIT_MS).sort((a, b) => a - b);
+  const typicalMs = gtoMs.length ? gtoMs[Math.floor(gtoMs.length / 2)] : 0;
+  const floorMs = Math.max(RM_MIN_PIT_MS, typicalMs * 0.3);
   let plain = null, dc = null;
   pitStops.forEach(s => {
     const c = clsByNum[s.car_number];
     if (!c || c.resultClass !== "GTO") return;
     const ms = Number(s.pit_duration_ms);
-    if (!ms || ms < RM_MIN_PIT_MS || inRed(s.car_number, s.lap_number)) return;
+    if (!ms || ms < floorMs || inRed(s.car_number, s.lap_number)) return;
     const rec = { num: c.startNumber, name: c.name, seconds: ms / 1000, lap: s.lap_number, driverIn: s.driver_in || null, driverOut: s.driver_out || null };
     if (s.driver_change){ if (!dc || rec.seconds < dc.seconds) dc = rec; }
     else if (!plain || rec.seconds < plain.seconds) plain = rec;
