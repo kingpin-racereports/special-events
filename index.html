@@ -3434,6 +3434,9 @@ async function refreshRedmistCar(race, carNumber, skipRender){
   if (!race.redmistLive) race.redmistLive = { byCarNumber:{}, statsByCarNumber:{} };
   if (pos) race.redmistLive.byCarNumber[carNumber] = pos;
   if (stats) race.redmistLive.statsByCarNumber[carNumber] = stats;
+  // Saves Red Mist's grid slot to the car once it arrives (no-op when
+  // unchanged). Guarded so it can never break the live refresh.
+  if (pos){ try { applyQualifyingStartPositions(race); } catch (e){ console.error("[grid] start position update failed:", e); } }
   // Cleared (not kept) when the view returns nothing — a new stint with
   // no clean laps yet should read "—", not the previous driver's figure.
   if (!consErr){
@@ -6296,6 +6299,7 @@ async function loadRaceResults(race){
   if (!data?.length){ race.raceResults = null; scheduleRender(); return; }
   const latest = pickResultSession(data, race);
   race.raceResults = { sessionName: latest.name, rows: latest.rows, checkeredAt: latest.at || null };
+  try { applyQualifyingStartPositions(race); } catch (e){ console.error("[grid] start position update failed:", e); }
   scheduleRender();
 }
 
@@ -6340,11 +6344,35 @@ function qualiClassStartPos(race, carNumber){
   return idx >= 0 && ranked[idx].best != null ? idx + 1 : null;
 }
 
+// Red Mist's own class grid slot (icsp -> starting_class_position) for this
+// car's Race session: the live row first, else the saved final results.
+// Same figure Red Mist's class_positions_gained counts from, so the heatmap
+// and the +/- badge agree. Null until Red Mist has a grid (0 = none yet);
+// qualifying-session rows are ignored — their icsp isn't the race grid.
+function gridClassStartPos(race, carNumber){
+  if (!race) return null;
+  const n = String(carNumber);
+  const valid = r => {
+    const v = Number(r?.starting_class_position);
+    return Number.isFinite(v) && v > 0 ? v : null;
+  };
+  const live = race.redmistLive?.byCarNumber?.[carNumber]
+    || (race.redmistLive?.fullField || []).find(r => String(r.car_number) === n);
+  if (live && (live.session_type == null || live.session_type === "Race")){
+    const v = valid(live);
+    if (v != null) return v;
+  }
+  const res = (race.raceResults?.rows || []).find(r => String(r.car_number) === n);
+  return valid(res);
+}
+
 // Starting position used everywhere (tile badge, heatmap, archive delta):
-// qualifying-derived when available, otherwise whatever is saved on the car.
+// Red Mist's race grid once it exists; before that the qualifying /
+// Saturday-best-lap ranking; otherwise whatever is saved on the car.
 function startPosFor(car){
   const race = state.races.find(r => r.id === state.currentRaceId);
-  const derived = race && race.status !== "archived" ? qualiClassStartPos(race, car.number) : null;
+  const derived = race && race.status !== "archived"
+    ? (gridClassStartPos(race, car.number) ?? qualiClassStartPos(race, car.number)) : null;
   return derived ?? parsePosition(car.startingPosition);
 }
 
@@ -6355,7 +6383,7 @@ function startPosFor(car){
 function applyQualifyingStartPositions(race){
   if (!race || race.status === "archived") return;
   (race.cars || []).forEach(car => {
-    const derived = qualiClassStartPos(race, car.number);
+    const derived = gridClassStartPos(race, car.number) ?? qualiClassStartPos(race, car.number);
     if (derived == null || derived === parsePosition(car.startingPosition)) return;
     car.startingPosition = derived;
     (state.cars || []).forEach(c => { if (c.id === car.id) c.startingPosition = derived; });
