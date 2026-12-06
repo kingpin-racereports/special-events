@@ -1336,11 +1336,19 @@ function rmDropPostRaceStops(stops, lapRows, resultRows){
   const cross = {};
   (lapRows || []).forEach(l => { cross[`${l.car_number}|${l.lap_number}`] = new Date(l.captured_at).getTime(); });
   const finalLap = Object.fromEntries((resultRows || []).map(r => [String(r.car_number), r.laps || 0]));
+  const lastLapRow = {};
+  (lapRows || []).forEach(l => { const k = String(l.car_number); lastLapRow[k] = Math.max(lastLapRow[k] || 0, Number(l.lap_number) || 0); });
   return stops.filter(st => {
+    // A stop on a lap the car never completed isn't a service stop: the car
+    // retired in the pits (#290 COTA Sat: last lap 134, "stop" on 135 —
+    // the 19s was it leaving pit lane for the paddock) or drove in after
+    // the flag. Checked first, for every car, not just as a fallback.
+    const k = String(st.car_number);
+    const fl = Math.max(finalLap[k] || 0, lastLapRow[k] || 0);
+    if (fl && st.lap_number > fl) return false;
     const t = cross[`${st.car_number}|${st.lap_number - 1}`];
     if (checkered != null && t != null) return t < checkered - 1000;
-    const fl = finalLap[String(st.car_number)];
-    return !(fl && st.lap_number > fl);
+    return true;
   });
 }
 const rmServiceStops = stops => (stops || []).filter(s => !rmIsPenaltyStop(s));
