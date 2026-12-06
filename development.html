@@ -6247,8 +6247,11 @@ async function loadFinishedRaceState(race){
   // last real stop (stops under the checkered are never recorded).
   const resultByCar = {};
   rr.rows.forEach(r => { resultByCar[String(r.car_number)] = r; });
+  // Stops on a lap the car never completed (towed in after stopping on
+  // track, or the drive back to the paddock) aren't service stops.
+  const realStops = rmServiceStops(rmDropPostRaceStops(stops.data || [], [], rr.rows));
   const lastStop = {};
-  rmServiceStops(stops.data).forEach(s => {
+  realStops.forEach(s => {
     const cur = lastStop[s.car_number];
     if (!cur || (s.stop_num ?? 0) > (cur.stop_num ?? 0)) lastStop[s.car_number] = s;
   });
@@ -6272,7 +6275,7 @@ async function loadFinishedRaceState(race){
   fullField.forEach(r => { if (carNumbers.includes(r.car_number)) byCarNumber[r.car_number] = r; });
   (stats.data || []).forEach(r => { statsByCarNumber[r.car_number] = r; });
   (cons.data || []).forEach(r => { consistencyByCarNumber[r.car_number] = r; });
-  rmServiceStops(stops.data).forEach(r => { stopCountsByCarNumber[r.car_number] = (stopCountsByCarNumber[r.car_number] || 0) + 1; });
+  realStops.forEach(r => { stopCountsByCarNumber[r.car_number] = (stopCountsByCarNumber[r.car_number] || 0) + 1; });
   const finishedAt = fullField.reduce((m, r) => Math.max(m, new Date(r.fetched_at || 0).getTime()), 0) || rr.checkeredAt || Date.now();
   race.redmistLive = { byCarNumber, statsByCarNumber, consistencyByCarNumber, fullField, stopCountsByCarNumber, finished: true, finishedAt };
   scheduleRender();
