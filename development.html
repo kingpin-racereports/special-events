@@ -602,6 +602,12 @@
     .plan-side .track-detail-box{margin:16px 0;}
     .plan-side > :first-child,.plan-side .results-panel:first-child{margin-top:0;}
   }
+  /* Race-plan info chips (Track / Duration / Green / Checkered) fill the
+     same width as the Track Map below them at every screen size: 4 across
+     when there's room, 2x2 in the narrower side column, 1 column on phones. */
+  .plan-side .chip-grid{max-width:none;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));}
+  .plan-side .chip > div{min-width:0;}
+  .plan-side .chip .val{overflow-wrap:anywhere;}
   @media (min-width:1440px){
     .results-overview-grid{grid-template-columns:repeat(var(--c2,6),minmax(0,1fr));}
   }
@@ -6207,11 +6213,41 @@ async function loadFinishedRaceState(race){
     scope(supabase.from("redmist_live_positions").select("*")),
     scope(supabase.from("redmist_current_stint_stats").select("*")).in("car_number", carNumbers),
     scope(supabase.from("redmist_current_stint_consistency").select("*")).in("car_number", carNumbers),
-    scope(supabase.from("redmist_live_pit_stops").select("car_number, penalty_served")),
+    scope(supabase.from("redmist_live_pit_stops").select("car_number, penalty_served, stop_num, lap_number, pit_duration_ms")),
   ]);
   if (pos.error){ console.error("[finished] positions fetch failed:", pos.error); return; }
   if (isLiveAttached(race)) return; // a live session attached while we were fetching — it wins
   const fullField = pos.data || [];
+  // The live rows hold whatever Red Mist's feed said last, and after the
+  // flag that isn't the result: it rolled lap counters back (#77 Sat COTA:
+  // 168 -> 167) and reshuffled class positions, and the drive back to the
+  // paddock shows up as a pit stop (Last Pit / Pit Time). The saved final
+  // results are the corrected classification, so their laps and positions
+  // replace the live ones, and Last Pit / Pit Time come from each car's
+  // last real stop (stops under the checkered are never recorded).
+  const resultByCar = {};
+  rr.rows.forEach(r => { resultByCar[String(r.car_number)] = r; });
+  const lastStop = {};
+  rmServiceStops(stops.data).forEach(s => {
+    const cur = lastStop[s.car_number];
+    if (!cur || (s.stop_num ?? 0) > (cur.stop_num ?? 0)) lastStop[s.car_number] = s;
+  });
+  fullField.forEach(r => {
+    const res = resultByCar[String(r.car_number)];
+    if (res){
+      if (res.laps != null) r.last_lap_completed = res.laps;
+      if (res.overall_position != null) r.overall_position = res.overall_position;
+      if (res.class_position != null){
+        r.class_position = res.class_position;
+        if (r.starting_class_position > 0) r.class_positions_gained = r.starting_class_position - res.class_position;
+      }
+    }
+    if (!stops.error){
+      const st = lastStop[r.car_number];
+      r.last_lap_pitted = st ? st.lap_number : null;
+      r.pit_duration_ms = st ? st.pit_duration_ms : null;
+    }
+  });
   const byCarNumber = {}, statsByCarNumber = {}, consistencyByCarNumber = {}, stopCountsByCarNumber = {};
   fullField.forEach(r => { if (carNumbers.includes(r.car_number)) byCarNumber[r.car_number] = r; });
   (stats.data || []).forEach(r => { statsByCarNumber[r.car_number] = r; });
@@ -7339,7 +7375,14 @@ function liveTimingBlock(car){
   // stdev / mean so they hold across tracks of different lap lengths
   // (1% / 2% ≈ 1.3s / 2.5s on a 2:06 lap).
   const cons = race.redmistLive.consistencyByCarNumber?.[car.number];
-  const stdevSec = cons?.stdev_lap_seconds ?? null;
+  // Held back until the stint has enough clean laps for the figure to mean
+  // something — a handful of laps (race start, traffic) gives a misleading
+  // stdev and makes one car show a number while the other shows "—".
+  // Average Lap uses the same clean laps (clean_avg_lap_seconds) — the
+  // stint-stats average only drops pit laps, so yellow laps inflated it.
+  const CONSISTENCY_MIN_CLEAN_LAPS = 5;
+  const consistencyReady = (cons?.clean_lap_count ?? 0) >= CONSISTENCY_MIN_CLEAN_LAPS;
+  const stdevSec = consistencyReady ? (cons?.stdev_lap_seconds ?? null) : null;
   const cv = (stdevSec!=null && cons?.clean_avg_lap_seconds) ? stdevSec / cons.clean_avg_lap_seconds : null;
   const consistencyLabel = stdevSec==null ? "—" : `±${Number(stdevSec).toFixed(3)}s`;
   const consistencyColor = cv==null ? null : cv>=0.02 ? T.red : cv>=0.01 ? T.amber : T.green;
@@ -7364,12 +7407,24 @@ function liveTimingBlock(car){
   const ls = state.liveSession;
   const trendKey = ls?.type === "Race" && !isCheckered() ? paceTrendKey(state.redmistEventId, ls.id, ls.name) : null;
   const ownStatus = liveCarStatus(pos, leaderLaps);
+  // After the flag Red Mist's live gaps no longer line up with the final
+  // order, so a finished race's gaps come from the result itself: laps
+  // down if the cars finished on different laps, otherwise the time between
+  // their last crossings (whole seconds — the poll's own resolution).
+  const finished = !!race.redmistLive.finished;
+  const finishGap = (front, back) => {
+    if (!front || !back) return null;
+    const dl = (front.last_lap_completed || 0) - (back.last_lap_completed || 0);
+    if (dl > 0) return `${dl} lap${dl === 1 ? "" : "s"}`;
+    const a = Date.parse(front.last_lap_at), b = Date.parse(back.last_lap_at);
+    return Number.isFinite(a) && Number.isFinite(b) && b >= a ? `~${Math.round((b - a) / 1000)}s` : null;
+  };
   const neighbourTile = (label, r, gap) => {
     if (!r) return tile(label, "—", label === "Car Ahead" && pos.class_position === 1 ? "Class leader" : null);
     const st = liveCarStatus(r, leaderLaps);
     const trend = (st || ownStatus) ? null
       : neighbourTrend(pos.car_number, r, gap, label === "Car Ahead" ? "ahead" : "behind", trendKey);
-    const sub = `#${esc(r.car_number)}${r.team_name ? ` · ${esc(r.team_name)}` : ""}${st ? liveStatusBadge(st) : ""}${trend ? trend.line : ""}`;
+    const sub = `#${esc(r.car_number)}${r.team_name ? ` ${esc(r.team_name)}` : ""}${st ? liveStatusBadge(st) : ""}${trend ? trend.line : ""}`;
     return tile(label, (gap ? esc(gap) : "—") + (trend ? trend.arrow : ""), sub);
   };
 
@@ -7406,11 +7461,11 @@ function liveTimingBlock(car){
 
         ${tile("Current Lap", pos.last_lap_completed != null ? esc(String(pos.last_lap_completed)) : "—")}
         ${tile("Last Lap", esc(trimLapTime(pos.last_lap_time)))}
-        ${tile("Average Lap", stats ? fmtLapSeconds(stats.avg_lap_seconds) : "—")}
+        ${tile("Average Lap", cons?.clean_avg_lap_seconds != null ? fmtLapSeconds(Number(cons.clean_avg_lap_seconds)) : "—")}
 
         ${tile("Class Pace", classPace!=null ? fmtLapSeconds(classPace) : "—", paceSub)}
-        ${neighbourTile("Car Ahead", ahead, pos.current_gap)}
-        ${neighbourTile("Car Behind", behind, behind?.current_gap)}
+        ${neighbourTile("Car Ahead", ahead, finished ? finishGap(ahead, pos) : pos.current_gap)}
+        ${neighbourTile("Car Behind", behind, finished ? finishGap(pos, behind) : behind?.current_gap)}
 
         ${tile("Consistency", consistencyColor ? `<span style="color:${consistencyColor}">${consistencyLabel}</span>` : consistencyLabel)}
         ${tile("Last Pit", pos.last_lap_pitted!=null ? `Lap ${pos.last_lap_pitted}` : "—")}
@@ -8324,16 +8379,11 @@ async function handleAction(act, el){
     }
     case "toggle-car-plan": {
       const carId = el.getAttribute("data-car");
-      // One open tile at a time: opening a car closes any other.
-      const opening = !state.expandedCarPlans.has(carId);
-      state.expandedCarPlans = opening ? new Set([carId]) : new Set();
+      // Each tile opens/closes on its own — opening one leaves any others
+      // that are already open as they are.
+      if (state.expandedCarPlans.has(carId)) state.expandedCarPlans.delete(carId);
+      else state.expandedCarPlans.add(carId);
       render();
-      // Closing a tile above this one shifts it up the page — bring the
-      // newly opened tile's header back into view if it scrolled off.
-      if (opening){
-        const head = document.querySelector(`[data-act="toggle-car-plan"][data-car="${CSS.escape(carId)}"]`);
-        if (head && head.getBoundingClientRect().top < 0) head.scrollIntoView({ block:"start" });
-      }
       break;
     }
     case "prompt-retire-car": {
