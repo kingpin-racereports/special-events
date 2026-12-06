@@ -5911,7 +5911,13 @@ function competitorPitTimesPanel(race, focusNum){
   if (state.archiveLoading || !all?.length) return "";
   // In a car's tile: only the cars that finished ahead of it in class, plus
   // the car itself for reference.
-  const clsPos = Object.fromEntries((race.archiveResults.classification || []).map(c => [String(c.startNumber), c.positionInClass]));
+  const cls = race.archiveResults.classification || [];
+  // A car that didn't finish (DNF / DNS) has nothing to compare — no panel.
+  if (focusNum != null){
+    const me = cls.find(c => String(c.startNumber) === String(focusNum));
+    if (me && (me.status === "DNF" || me.status === "DNS")) return "";
+  }
+  const clsPos = Object.fromEntries(cls.map(c => [String(c.startNumber), c.positionInClass]));
   const mine = focusNum != null ? clsPos[String(focusNum)] : null;
   const rows = mine != null ? all.filter(r => clsPos[String(r.num)] != null && clsPos[String(r.num)] <= mine) : all;
   if (!rows.length || (focusNum != null && rows.length < 2)) return "";
