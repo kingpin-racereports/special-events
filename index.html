@@ -7348,6 +7348,8 @@ function liveTimingBlock(car){
   // Held back until the stint has enough clean laps for the figure to mean
   // something — a handful of laps (race start, traffic) gives a misleading
   // stdev and makes one car show a number while the other shows "—".
+  // Average Lap uses the same clean laps (clean_avg_lap_seconds) — the
+  // stint-stats average only drops pit laps, so yellow laps inflated it.
   const CONSISTENCY_MIN_CLEAN_LAPS = 5;
   const consistencyReady = (cons?.clean_lap_count ?? 0) >= CONSISTENCY_MIN_CLEAN_LAPS;
   const stdevSec = consistencyReady ? (cons?.stdev_lap_seconds ?? null) : null;
@@ -7380,7 +7382,7 @@ function liveTimingBlock(car){
     const st = liveCarStatus(r, leaderLaps);
     const trend = (st || ownStatus) ? null
       : neighbourTrend(pos.car_number, r, gap, label === "Car Ahead" ? "ahead" : "behind", trendKey);
-    const sub = `#${esc(r.car_number)}${r.team_name ? ` · ${esc(r.team_name)}` : ""}${st ? liveStatusBadge(st) : ""}${trend ? trend.line : ""}`;
+    const sub = `#${esc(r.car_number)}${r.team_name ? ` ${esc(r.team_name)}` : ""}${st ? liveStatusBadge(st) : ""}${trend ? trend.line : ""}`;
     return tile(label, (gap ? esc(gap) : "—") + (trend ? trend.arrow : ""), sub);
   };
 
@@ -7417,7 +7419,7 @@ function liveTimingBlock(car){
 
         ${tile("Current Lap", pos.last_lap_completed != null ? esc(String(pos.last_lap_completed)) : "—")}
         ${tile("Last Lap", esc(trimLapTime(pos.last_lap_time)))}
-        ${tile("Average Lap", stats ? fmtLapSeconds(stats.avg_lap_seconds) : "—")}
+        ${tile("Average Lap", cons?.clean_avg_lap_seconds != null ? fmtLapSeconds(Number(cons.clean_avg_lap_seconds)) : "—")}
 
         ${tile("Class Pace", classPace!=null ? fmtLapSeconds(classPace) : "—", paceSub)}
         ${neighbourTile("Car Ahead", ahead, pos.current_gap)}
