@@ -7792,7 +7792,7 @@ function carPlanSection(cp, plan, archived){
         ` : `<button class="add-driver" style="color:${car.accent};margin-top:10px;" data-act="start-add-reserve" data-car="${car.id}">${icon("plus",14)} Add Reserve Driver</button>`}
       </div>` : ""}
 
-      ${(cp.log && cp.log.length) ? `
+      ${(SHOW_STINT_ADJUSTMENTS && cp.log && cp.log.length) ? `
       <div class="log-head">
         <span class="lbl">Stint Adjustments</span>
         ${!readOnly ? `<button class="log-clear" data-act="clear-stint-log" data-car="${car.id}">Clear</button>` : ""}
@@ -7817,6 +7817,11 @@ function carPlanSection(cp, plan, archived){
     </div>`;
 }
 
+// Stint Adjustments log is hidden from the UI. cp.log is still written and
+// saved as before (kept for diagnosing the stint process) — flip to true to
+// show it again.
+const SHOW_STINT_ADJUSTMENTS = false;
+
 // Archived tiles: header for the collapsible Stints section. Opens a
 // wrapper that carPlanSection() closes after the adjustment log. Toggled
 // in place (toggleStintSection) rather than through render(), so opening
@@ -7824,7 +7829,7 @@ function carPlanSection(cp, plan, archived){
 function stintSectionOpen(car, stints, cp){
   const open = state.expandedStintSections.has(car.id);
   const n = stints.filter(s => !s.removed && !s.negligibleFinal).length;
-  const adj = (cp.log || []).length;
+  const adj = SHOW_STINT_ADJUSTMENTS ? (cp.log || []).length : 0;
   const meta = `${n} stint${n === 1 ? "" : "s"}${adj ? ` · ${adj} adjustment${adj === 1 ? "" : "s"}` : ""}`;
   return `
       <div class="stint-section ${open ? "open" : ""}" data-car="${car.id}">
