@@ -1403,21 +1403,29 @@ function rmFastestLap(classification){
 // Fastest GTO pit stops by Red Mist's pit duration, split by whether the
 // driver changed. Stops overlapping a red flag are excluded — the pit
 // clock keeps running while the field is stopped.
+// Does a stop overlap a red flag? Its window is the stop itself: from the
+// completion of its lap minus the stop's duration, to that completion, with a
+// minute of slack each side (same rule as the per-car pit table). Previously
+// ±10 minutes around the lap's completion, which caught stops made just
+// AFTER a red flag ended (COTA Sat #77 lap 24, 88s: left out of its pit
+// total, though Red Mist Desk shows no red-flag overlap).
+function rmStopInRed(lapEndMs, durationMs, redPeriods){
+  if (lapEndMs == null || !redPeriods?.length) return false;
+  const from = lapEndMs - (Number(durationMs) || 0) - 60000, to = lapEndMs + 60000;
+  return redPeriods.some(p => from <= (p.end || p.start) && to >= p.start);
+}
 function rmFastestStops(classification, pitStops, lapRows, redPeriods){
   const clsByNum = Object.fromEntries(classification.map(c => [c.startNumber, c]));
   const lapTime = {};
   lapRows.forEach(l => { lapTime[`${l.car_number}|${l.lap_number}`] = new Date(l.captured_at).getTime(); });
-  const inRed = (num, lap) => {
-    const t = lapTime[`${num}|${lap}`];
-    return t != null && redPeriods.some(p => t >= p.start - 600000 && t <= (p.end || p.start) + 600000);
-  };
+  const inRed = s => rmStopInRed(lapTime[`${s.car_number}|${s.lap_number}`], s.pit_duration_ms, redPeriods);
   // Red Mist's pit duration is sometimes far too short (COTA Sat: #928's
   // lap-69 driver change read 5s while the lap took 6:11; its lap-133 stop
   // 15s). A stop under 30% of the class's typical stop can't happen at
   // pit-lane speed — same "impossibly short" rule as Red Mist Desk's data
   // check — so it can't be a fastest stop. 15s stays the absolute floor.
   const gtoMs = pitStops
-    .filter(s => clsByNum[s.car_number]?.resultClass === "GTO" && !inRed(s.car_number, s.lap_number))
+    .filter(s => clsByNum[s.car_number]?.resultClass === "GTO" && !inRed(s))
     .map(s => Number(s.pit_duration_ms)).filter(ms => ms >= RM_MIN_PIT_MS).sort((a, b) => a - b);
   const typicalMs = gtoMs.length ? gtoMs[Math.floor(gtoMs.length / 2)] : 0;
   const floorMs = Math.max(RM_MIN_PIT_MS, typicalMs * 0.3);
@@ -1426,7 +1434,7 @@ function rmFastestStops(classification, pitStops, lapRows, redPeriods){
     const c = clsByNum[s.car_number];
     if (!c || c.resultClass !== "GTO") return;
     const ms = Number(s.pit_duration_ms);
-    if (!ms || ms < floorMs || inRed(s.car_number, s.lap_number)) return;
+    if (!ms || ms < floorMs || inRed(s)) return;
     const rec = { num: c.startNumber, name: c.name, seconds: ms / 1000, lap: s.lap_number, driverIn: s.driver_in || null, driverOut: s.driver_out || null };
     if (s.driver_change){ if (!dc || rec.seconds < dc.seconds) dc = rec; }
     else if (!plain || rec.seconds < plain.seconds) plain = rec;
@@ -1441,15 +1449,12 @@ function rmFastestStops(classification, pitStops, lapRows, redPeriods){
 function rmPitTimes(classification, pitStops, lapRows, redPeriods){
   const lapTime = {};
   lapRows.forEach(l => { lapTime[`${l.car_number}|${l.lap_number}`] = new Date(l.captured_at).getTime(); });
-  const inRed = (num, lap) => {
-    const t = lapTime[`${num}|${lap}`];
-    return t != null && redPeriods.some(p => t >= p.start - 600000 && t <= (p.end || p.start) + 600000);
-  };
+  const inRed = s => rmStopInRed(lapTime[`${s.car_number}|${s.lap_number}`], s.pit_duration_ms, redPeriods);
   return classification
     .filter(c => c.resultClass === "GTO" && c.status === "Normal")
     .map(c => {
       const stops = pitStops.filter(s => s.car_number === c.startNumber);
-      const totalMs = stops.reduce((a, s) => a + (!inRed(s.car_number, s.lap_number) && Number(s.pit_duration_ms) > 0 ? Number(s.pit_duration_ms) : 0), 0);
+      const totalMs = stops.reduce((a, s) => a + (!inRed(s) && Number(s.pit_duration_ms) > 0 ? Number(s.pit_duration_ms) : 0), 0);
       return { num: c.startNumber, name: c.name, stops: stops.length, driverChanges: stops.filter(s => s.driver_change).length, seconds: totalMs / 1000 };
     })
     .sort((a, b) => a.seconds - b.seconds);
@@ -2240,10 +2245,7 @@ async function buildSaturdayDebrief(src){
   const redPeriods = periods.length ? rmFlagSummary(periods).redFlags : [];
   const lapTime = {};
   lapRows.forEach(l => { lapTime[`${l.car_number}|${l.lap_number}`] = new Date(l.captured_at).getTime(); });
-  const inRed = s => {
-    const t = lapTime[`${s.car_number}|${s.lap_number}`];
-    return t != null && redPeriods.some(p => t >= p.start - 600000 && t <= (p.end || p.start) + 600000);
-  };
+  const inRed = s => rmStopInRed(lapTime[`${s.car_number}|${s.lap_number}`], s.pit_duration_ms, redPeriods);
 
   // Every car, not just ours — rival driver profiles feed the matchup.
   const fieldByNum = {}, paceCharts = {};
