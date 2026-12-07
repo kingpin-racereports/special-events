@@ -1470,10 +1470,50 @@ function rmPitTimes(classification, pitStops, lapRows, redPeriods){
 // out before each driver change, driver in after it).
 // A car's real service stops (no penalties, no sub-15s timing noise), in
 // lap order. These are the only places a stint can end or a driver change.
-function rmCarStops(carNumber, pitStops){
-  return (pitStops || []).filter(st => st.car_number === carNumber && !rmIsPenaltyStop(st)
-      && (Number(st.pit_duration_ms) >= RM_MIN_PIT_MS || st.driver_change === true))
+// With lapRows, each stop is first checked against the lap rows for a
+// driver swap (rmMarkLapSwaps), so a real swap is kept even when Red Mist's
+// pit duration reads under 15s or the stop row says driver in = driver out.
+function rmCarStops(carNumber, pitStops, lapRows){
+  const own = (pitStops || []).filter(st => st.car_number === carNumber && !rmIsPenaltyStop(st));
+  return (lapRows ? rmMarkLapSwaps(carNumber, own, lapRows) : own)
+    .filter(st => Number(st.pit_duration_ms) >= RM_MIN_PIT_MS || st.driver_change === true)
     .sort((a, b) => a.lap_number - b.lap_number);
+}
+
+// Driver swaps read from the lap rows. A stop's row can miss its swap: the
+// Desk import writes driver in = driver out on every stop, and Red Mist's
+// pit duration can read a few seconds where the line runs through pit lane
+// before the box (#77 COTA Sun: swaps on laps 44 and 117 read 7.0s and
+// 2.8s, so both were dropped as timing noise and the seat times came out
+// Moses 1–12 / Afflerbach 13–94 / Marc 95–131). A stop is a swap when the
+// driver on most of the laps just before it (through its in-lap) differs
+// from the driver on most of the laps just after it. Majority over a few
+// laps either side, so a one-lap glitch (a blank name, #77's "Kyle Ray" on
+// lap 131) doesn't read as a change. Returns copies; stops that already
+// record a change are left as they are.
+const RM_SWAP_WINDOW_LAPS = 3;
+function rmMarkLapSwaps(carNumber, stops, lapRows){
+  const byLap = {};
+  (lapRows || []).forEach(l => { if (l.car_number === carNumber && l.driver_name) byLap[l.lap_number] = l.driver_name; });
+  if (!Object.keys(byLap).length) return stops;
+  const majority = (from, to) => {
+    const count = [];
+    for (let L = from; L <= to; L++){
+      const n = byLap[L]; if (!n) continue;
+      const hit = count.find(c => sameDriverName(c.name, n));
+      if (hit) hit.n++; else count.push({ name: n, n: 1 });
+    }
+    count.sort((a, b) => b.n - a.n);
+    // Needs a clear winner: at least 2 laps and more than any other name.
+    return count[0] && count[0].n >= 2 && (!count[1] || count[0].n > count[1].n) ? count[0].name : null;
+  };
+  return stops.map(st => {
+    if (st.driver_change === true || st.lap_number == null) return st;
+    const before = majority(st.lap_number - RM_SWAP_WINDOW_LAPS + 1, st.lap_number);
+    const after = majority(st.lap_number + 1, st.lap_number + RM_SWAP_WINDOW_LAPS);
+    if (!before || !after || sameDriverName(before, after)) return st;
+    return { ...st, driver_change: true, driver_out: before, driver_in: after, swap_from_laps: true };
+  });
 }
 
 // Driver for each lap. Red Mist's per-lap driver name lags or sticks at
@@ -1500,7 +1540,7 @@ function rmDriverForLaps(carNumber, laps, lapRows, pitStops, finalDriver){
     return hits.length === 1 ? hits[0] : n;
   };
 
-  const stops = rmCarStops(carNumber, pitStops);
+  const stops = rmCarStops(carNumber, pitStops, lapRows);
   const segOf = lap => stops.filter(st => st.lap_number < lap).length;
   const segLaps = Array.from({ length: stops.length + 1 }, () => []);
   laps.forEach(l => segLaps[segOf(l.lap)].push(l.lap));
@@ -1580,7 +1620,7 @@ function rmDriverConsistency(ourNumbers, classification, lapsByPos, lapRows, pit
       const clean = med ? g.times.filter(t => t <= med * 1.10) : []; // traffic, off, incident, out-lap
       const avg = clean.length ? clean.reduce((a, b) => a + b, 0) / clean.length : null;
       const stdev = clean.length >= 3 ? Math.sqrt(clean.reduce((a, x) => a + (x - avg) ** 2, 0) / (clean.length - 1)) : null;
-      return { driver: g.driver, laps: g.laps, cleanLaps: clean.length, avg, stdev, ranges: g.ranges, seconds: g.seconds, adj: 4 }; // adj: summary version (4 = no rolling-median detrend)
+      return { driver: g.driver, laps: g.laps, cleanLaps: clean.length, avg, stdev, ranges: g.ranges, seconds: g.seconds, adj: 5 }; // adj: summary version (4 = no rolling-median detrend, 5 = swaps read from lap rows)
     });
   });
   return out;
@@ -1636,7 +1676,7 @@ function debriefCarStints(car, lapsByPos, lapRows, pitStops, finalDriver){
   const pitLaps = new Set(rmPitCycles(lapRows.filter(l => l.car_number === car.startNumber)).inLaps);
   pitStops.forEach(s => { if (s.car_number === car.startNumber) pitLaps.add(s.lap_number); });
   // Stint boundaries: the car's real stops only, each ending on its in-lap.
-  const stops = rmCarStops(car.startNumber, pitStops);
+  const stops = rmCarStops(car.startNumber, pitStops, lapRows);
   const endLaps = new Set(stops.length ? stops.map(s => s.lap_number) : [...pitLaps]);
 
   const stints = [];
@@ -3113,7 +3153,7 @@ async function loadRedmistArchive(race){
   // No summary yet, or one saved before fastest-stop / driver consistency
   // were added — build (and, for engineers, save) a fresh one.
   const dcEntries = summary ? Object.values(summary.driver_consistency || {}).flat() : [];
-  if (!summary || summary.driver_consistency == null || summary.pit_times == null || dcEntries.some(e => !e.ranges || e.seconds == null || e.adj !== 4)) return buildRedmistArchive(race, { save: state.isEngineer });
+  if (!summary || summary.driver_consistency == null || summary.pit_times == null || dcEntries.some(e => !e.ranges || e.seconds == null || e.adj !== 5)) return buildRedmistArchive(race, { save: state.isEngineer });
   return rmAssemble(rmClassification(resultRows), resultRows[0].session_name, summary);
 }
 
