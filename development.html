@@ -1113,9 +1113,54 @@ function computeStints(classification, lapsByPos, classFilter, minLapsForBest){
   const longestEntries = [];
   const seenNums = new Set();
   stints.filter(s=>s.laps.length===maxLen).forEach(s => {
-    if (!seenNums.has(s.num)){ seenNums.add(s.num); longestEntries.push({ num: s.num, name: s.name }); }
+    if (!seenNums.has(s.num)){ seenNums.add(s.num); longestEntries.push({ num: s.num, name: s.name, fromLap: s.laps[0].lap, toLap: s.laps[s.laps.length-1].lap }); }
   });
   return { best, longest: { lapCount: maxLen, entries: longestEntries } };
+}
+
+// Longest stint: the most laps a car ran between pit stops, cautions
+// included - from the lap after one stop through the in-lap of the next
+// (#77 COTA Sun: laps 66-94 = 29). computeStints' "longest" counted only
+// unbroken green-flag runs, so every caution split a stint (it topped out
+// at 20). Stops that break a stint: the car's service stops (rmCarStops)
+// of at least RM_MIN_SERVICE_STOP_MS or with a driver change - a short
+// drive-through doesn't end a fuel run - plus any pit visit under caution.
+// First stint from lap 1, last to the car's final lap.
+function rmLongestStint(classification, pitStops, lapRows, classFilter){
+  let best = null;
+  classification.forEach(r => {
+    if (classFilter && classFilter.size && !classFilter.has(r.resultClass)) return;
+    const finalLap = Number(r.numberOfLaps) || 0;
+    if (!finalLap) return;
+    const service = rmCarStops(r.startNumber, pitStops, lapRows)
+      .filter(s => Number(s.pit_duration_ms) >= RM_MIN_SERVICE_STOP_MS || s.driver_change === true)
+      .map(s => s.lap_number);
+    // A pit visit under caution is a service stop whatever its recorded
+    // duration - penalties aren't served under yellow, and Red Mist's pit
+    // duration can read short (#282 COTA Sun: stop on lap 117 under
+    // yellow, same driver either side, so the stint ran 104-150 instead of
+    // 104-117 / 118-150). Also covers a pit-flagged in-lap under caution
+    // with no stop row.
+    const carLaps = (lapRows || []).filter(l => l.car_number === r.startNumber);
+    const cautionLap = new Set(carLaps.filter(l => l.caution_lap === true).map(l => l.lap_number));
+    const own = (pitStops || []).filter(st => st.car_number === r.startNumber && !rmIsPenaltyStop(st) && st.lap_number != null);
+    const cautionStops = own.filter(st => cautionLap.has(st.lap_number)).map(st => st.lap_number);
+    const flaggedOnly = [...rmPitCycles(carLaps).inLaps]
+      .filter(L => cautionLap.has(L) && !own.some(st => Math.abs(st.lap_number - L) <= 1));
+    const ends = [...new Set([...service, ...cautionStops, ...flaggedOnly])]
+      .filter(L => L >= 1 && L < finalLap)
+      .sort((a, b) => a - b);
+    let from = 1;
+    [...ends, finalLap].forEach(to => {
+      const len = to - from + 1;
+      if (len > 0){
+        if (!best || len > best.lapCount) best = { lapCount: len, entries: [{ num: r.startNumber, name: r.name, fromLap: from, toLap: to }] };
+        else if (len === best.lapCount && !best.entries.some(e => e.num === r.startNumber)) best.entries.push({ num: r.startNumber, name: r.name, fromLap: from, toLap: to });
+      }
+      from = to + 1;
+    });
+  });
+  return best;
 }
 
 // Reconstructs "laps led" from lap-completion order: at each point in time,
@@ -1531,6 +1576,8 @@ function rmMarkLapSwaps(carNumber, stops, lapRows){
 // driver when the stop records a change, otherwise whoever Red Mist named
 // for most of that stint's laps. Name flicker within a car (same surname,
 // different first name) resolves to the last name Red Mist reported.
+const RM_LATE_TAG_MIN_LAPS = 3;
+const RM_UNFLAGGED_STOP_FACTOR = 1.3;
 function rmDriverForLaps(carNumber, laps, lapRows, pitStops, finalDriver){
   const recorded = {};
   lapRows.forEach(l => {
@@ -1549,6 +1596,45 @@ function rmDriverForLaps(carNumber, laps, lapRows, pitStops, finalDriver){
     return hits.length === 1 ? hits[0] : n;
   };
 
+  // Late helmet-tag read. The driver can't change without a stop, so when
+  // Red Mist's name switches mid-stint on normal green laps (no sign of an
+  // unflagged stop) the timing was correcting a stale name, and the new
+  // name is the stint's driver back to the last stop (#282 COTA Sun:
+  // Laura Hayes took over at the lap-103 stop but timing kept Michael
+  // Robbins until lap 115). Needs the new name on the last
+  // RM_LATE_TAG_MIN_LAPS+ named laps of the stint, and both laps either
+  // side of the switch not pit laps and, when green, under
+  // RM_UNFLAGGED_STOP_FACTOR x the car's median green lap (a slow green lap
+  // there may be a stop timing missed). Otherwise the majority rule below
+  // applies.
+  const lapInfo = {};
+  lapRows.forEach(l => { if (l.car_number === carNumber) lapInfo[l.lap_number] = l; });
+  const medGreen = debriefMedian(Object.values(lapInfo)
+    .filter(l => l.caution_lap !== true && l.is_pit_lap !== true && Number(l.lap_time_seconds) > 0)
+    .map(l => Number(l.lap_time_seconds)));
+  const lateTagDriver = ls => {
+    const named = ls.filter(L => recorded[L]).map(L => ({ L, n: canon(recorded[L]) }));
+    if (named.length < RM_LATE_TAG_MIN_LAPS + 1) return null;
+    const last = named[named.length - 1].n;
+    let i = named.length - 1;
+    while (i > 0 && sameDriverName(named[i - 1].n, last)) i--;
+    if (i === 0 || named.length - i < RM_LATE_TAG_MIN_LAPS) return null;
+    const switchLap = named[i].L;
+    // The lap before the switch, skipping duplicate zero-time rows (#282
+    // COTA Sun lap 114 repeats lap 113's crossing with a 0 lap time).
+    let prevLap = switchLap - 1;
+    while (prevLap > 0 && lapInfo[prevLap] && !(Number(lapInfo[prevLap].lap_time_seconds) > 0)) prevLap--;
+    for (const L of [prevLap, switchLap]){
+      const x = lapInfo[L], t = Number(x?.lap_time_seconds);
+      if (!x || x.is_pit_lap === true || !(t > 0)) return null;
+      // Under caution every lap is slow, so lap time can't show a missed
+      // stop there; the missing pit flag has to do (#282 lap 16: Michael
+      // Robbins first read under yellow, 11 laps after the lap-5 stop).
+      if (x.caution_lap !== true && (!medGreen || t > medGreen * RM_UNFLAGGED_STOP_FACTOR)) return null;
+    }
+    return last;
+  };
+
   const stops = rmCarStops(carNumber, pitStops, lapRows);
   const segOf = lap => stops.filter(st => st.lap_number < lap).length;
   const segLaps = Array.from({ length: stops.length + 1 }, () => []);
@@ -1560,6 +1646,7 @@ function rmDriverForLaps(carNumber, laps, lapRows, pitStops, finalDriver){
     const before = k > 0 ? stops[k - 1] : null;
     let d = null;
     if (before && before.driver_change === true && before.driver_in) d = canon(before.driver_in);
+    if (!d) d = lateTagDriver(ls);
     if (!d){
       const count = {};
       ls.forEach(L => { const n = canon(recorded[L]); if (n) count[n] = (count[n] || 0) + 1; });
@@ -1643,7 +1730,7 @@ function rmDriverConsistency(ourNumbers, classification, lapsByPos, lapRows, pit
       const clean = med ? g.times.filter(t => t <= med * 1.10) : []; // traffic, off, incident, out-lap
       const avg = clean.length ? clean.reduce((a, b) => a + b, 0) / clean.length : null;
       const stdev = clean.length >= 3 ? Math.sqrt(clean.reduce((a, x) => a + (x - avg) ** 2, 0) / (clean.length - 1)) : null;
-      return { driver: g.driver, laps: g.laps, cleanLaps: clean.length, avg, stdev, ranges: g.ranges, seconds: g.seconds, adj: 7 }; // adj: summary version (4 = no rolling-median detrend, 5 = swaps read from lap rows, 6 = unnamed laps unassigned, 7 = fastest-stop floor)
+      return { driver: g.driver, laps: g.laps, cleanLaps: clean.length, avg, stdev, ranges: g.ranges, seconds: g.seconds, adj: 11 }; // adj: summary version (4 = no rolling-median detrend, 5 = swaps read from lap rows, 6 = unnamed laps unassigned, 7 = fastest-stop floor, 8 = longest stint between stops, 9 = longest stint lap range, 10 = caution stops end stints + late tag reads, 11 = late reads under caution)
     });
   });
   return out;
@@ -3138,7 +3225,7 @@ async function buildRedmistArchive(race, { save } = { save: false }){
   const paceEligible = classification.filter(c => c.numberOfLaps >= 0.5 * (classWinnerLaps[c.resultClass] || 0));
   const bestStints = computeStints(paceEligible, lapsByPos, new Set(["GTO"]), 15);
   const allStints = computeStints(classification, lapsByPos, new Set(["GTO"]), 15);
-  const stints = { best: bestStints.best, longest: allStints.longest };
+  const stints = { best: bestStints.best, longest: rmLongestStint(classification, pitStops, lapRows, new Set(["GTO"])) || allStints.longest };
 
   const flagRedPeriods = periods.length ? rmFlagSummary(periods).redFlags : redFlags;
   const stops = rmFastestStops(classification, pitStops, lapRows, flagRedPeriods);
@@ -3176,7 +3263,7 @@ async function loadRedmistArchive(race){
   // No summary yet, or one saved before fastest-stop / driver consistency
   // were added — build (and, for engineers, save) a fresh one.
   const dcEntries = summary ? Object.values(summary.driver_consistency || {}).flat() : [];
-  if (!summary || summary.driver_consistency == null || summary.pit_times == null || dcEntries.some(e => !e.ranges || e.seconds == null || e.adj !== 7)) return buildRedmistArchive(race, { save: state.isEngineer });
+  if (!summary || summary.driver_consistency == null || summary.pit_times == null || dcEntries.some(e => !e.ranges || e.seconds == null || e.adj !== 11)) return buildRedmistArchive(race, { save: state.isEngineer });
   return rmAssemble(rmClassification(resultRows), resultRows[0].session_name, summary);
 }
 
@@ -6108,8 +6195,13 @@ function renderArchiveResultsPanel(race){
   const longestStintSub = (ls) => {
     if (!ls) return "";
     const entries = ls.entries || (ls.nums||[]).map(n=>({num:n,name:""})); // old Supabase rows may lack entries
-    if (entries.length === 1) return `#${esc(entries[0].num)} ${esc(entries[0].name)}`;
-    return entries.map(e=>`#${esc(e.num)}`).join(", ");
+    // Lap range of the stint (older saved summaries may not have it).
+    const range = (e) => (e.fromLap != null && e.toLap != null) ? `Laps ${esc(e.fromLap)}–${esc(e.toLap)}` : "";
+    if (entries.length === 1){
+      const r = range(entries[0]);
+      return `#${esc(entries[0].num)} ${esc(entries[0].name)}${r ? `<br>${r}` : ""}`;
+    }
+    return entries.map(e => { const r = range(e); return `#${esc(e.num)}${r ? ` (${r.replace("Laps ","L")})` : ""}`; }).join(", ");
   };
 
   // Built as a list so the desktop grid can size itself to the tile count
