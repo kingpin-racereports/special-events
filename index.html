@@ -67,7 +67,10 @@
 
   /* ---- Home ---- */
   .home-wrap{min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:40px 24px;}
-  .home-main{flex:1;width:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;}
+  /* Top-anchored, not vertically centred: the event standings load a moment
+     after the page, and centring made everything jump up when they arrived.
+     Content now sits where it ends up anyway; tables fill in below it. */
+  .home-main{flex:1;width:100%;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;}
   .races-strip{width:100%;max-width:768px;margin-bottom:40px;}
   /* Live event standings on Home — same width rules as the races strip.
      Qualifying sessions sit side by side once there's room for two. */
@@ -503,6 +506,11 @@
   .stint-section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;border-radius:12px;background:var(--panel);border:1px solid var(--border);padding:12px 16px;cursor:pointer;user-select:none;}
   .stint-section-head .meta{font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--textFaint);display:flex;align-items:center;gap:10px;}
   .stint-section-body{display:none;margin-top:12px;}
+  /* Race page Final Results: collapsed shows a preview (top of the field +
+     our cars); the rest folds behind the expand tile. */
+  .results-panel.rf-collapsed tr[data-rf-more]{display:none;}
+  .rf-toggle{display:flex;align-items:center;justify-content:center;gap:8px;margin-top:10px;padding:10px 16px;border-radius:10px;background:var(--panel);border:1px solid var(--border);cursor:pointer;user-select:none;font-family:'JetBrains Mono',monospace;font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:var(--textMuted);}
+  .rf-toggle:hover{color:var(--text);}
   .stint-section.open .stint-section-body{display:block;}
   .log-head .lbl{font-family:'JetBrains Mono',monospace;font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:var(--textFaint);}
   .log-clear{background:none;border:none;color:var(--textFaint);font-size:11px;font-family:'JetBrains Mono',monospace;text-transform:uppercase;letter-spacing:0.06em;}
@@ -853,7 +861,7 @@ let state = {
   finishDrafts: {},
   openStintNotes: new Set(), // UI-only: which stint rows have their note field expanded
   expandedCarPlans: new Set(), // UI-only: which cars' plan sections are expanded (archive view — collapsed by default)
-  expandedStintSections: new Set(), // UI-only: archived car tiles whose Stints section is open (collapsed by default)
+  expandedResultsSections: new Set(), // UI-only: race ids whose Final Results table is expanded (race page — collapsed by default)
   expandedDebriefSections: new Set(), // UI-only: archived race ids whose Race Debrief section is open (engineers, collapsed by default)
   addingReserve: new Set(), // UI-only: which cars currently have the "Add Reserve Driver" input open
   reserveDraft: {}, // UI-only: in-progress reserve driver name per car id, keyed by car.id
@@ -1309,6 +1317,7 @@ function rmAvgLaps(classification, lapsByPos){
 
 // ---- Archive extras: fastest lap, fastest stops, per-driver consistency ----
 const RM_MIN_PIT_MS = 15000; // shorter "stops" are drive-throughs / timing noise
+const RM_MIN_SERVICE_STOP_MS = 35000; // fastest-stop stats: below this a "stop" is a drive-through (pit-lane transit alone)
 
 // Stops that served a penalty (drive-through / stop-and-go), marked by the
 // archive backfill from Red Mist's control log or the track's drive-through
@@ -1428,7 +1437,12 @@ function rmFastestStops(classification, pitStops, lapRows, redPeriods){
     .filter(s => clsByNum[s.car_number]?.resultClass === "GTO" && !inRed(s))
     .map(s => Number(s.pit_duration_ms)).filter(ms => ms >= RM_MIN_PIT_MS).sort((a, b) => a - b);
   const typicalMs = gtoMs.length ? gtoMs[Math.floor(gtoMs.length / 2)] : 0;
-  const floorMs = Math.max(RM_MIN_PIT_MS, typicalMs * 0.3);
+  // Also never under RM_MIN_SERVICE_STOP_MS: driving through pit lane alone
+  // takes ~24-41s at COTA (pit-lane time minus time stationary, across the
+  // field), so a shorter "stop" is a drive-through or a bad reading, not a
+  // fastest stop (#97 COTA Sun lap 13: 28s, two laps after a 40s stop under
+  // the opening caution - likely a drive-through penalty).
+  const floorMs = Math.max(RM_MIN_PIT_MS, RM_MIN_SERVICE_STOP_MS, typicalMs * 0.3);
   let plain = null, dc = null;
   pitStops.forEach(s => {
     const c = clsByNum[s.car_number];
@@ -1465,10 +1479,50 @@ function rmPitTimes(classification, pitStops, lapRows, redPeriods){
 // out before each driver change, driver in after it).
 // A car's real service stops (no penalties, no sub-15s timing noise), in
 // lap order. These are the only places a stint can end or a driver change.
-function rmCarStops(carNumber, pitStops){
-  return (pitStops || []).filter(st => st.car_number === carNumber && !rmIsPenaltyStop(st)
-      && (Number(st.pit_duration_ms) >= RM_MIN_PIT_MS || st.driver_change === true))
+// With lapRows, each stop is first checked against the lap rows for a
+// driver swap (rmMarkLapSwaps), so a real swap is kept even when Red Mist's
+// pit duration reads under 15s or the stop row says driver in = driver out.
+function rmCarStops(carNumber, pitStops, lapRows){
+  const own = (pitStops || []).filter(st => st.car_number === carNumber && !rmIsPenaltyStop(st));
+  return (lapRows ? rmMarkLapSwaps(carNumber, own, lapRows) : own)
+    .filter(st => Number(st.pit_duration_ms) >= RM_MIN_PIT_MS || st.driver_change === true)
     .sort((a, b) => a.lap_number - b.lap_number);
+}
+
+// Driver swaps read from the lap rows. A stop's row can miss its swap: the
+// Desk import writes driver in = driver out on every stop, and Red Mist's
+// pit duration can read a few seconds where the line runs through pit lane
+// before the box (#77 COTA Sun: swaps on laps 44 and 117 read 7.0s and
+// 2.8s, so both were dropped as timing noise and the seat times came out
+// Moses 1–12 / Afflerbach 13–94 / Marc 95–131). A stop is a swap when the
+// driver on most of the laps just before it (through its in-lap) differs
+// from the driver on most of the laps just after it. Majority over a few
+// laps either side, so a one-lap glitch (a blank name, #77's "Kyle Ray" on
+// lap 131) doesn't read as a change. Returns copies; stops that already
+// record a change are left as they are.
+const RM_SWAP_WINDOW_LAPS = 3;
+function rmMarkLapSwaps(carNumber, stops, lapRows){
+  const byLap = {};
+  (lapRows || []).forEach(l => { if (l.car_number === carNumber && l.driver_name) byLap[l.lap_number] = l.driver_name; });
+  if (!Object.keys(byLap).length) return stops;
+  const majority = (from, to) => {
+    const count = [];
+    for (let L = from; L <= to; L++){
+      const n = byLap[L]; if (!n) continue;
+      const hit = count.find(c => sameDriverName(c.name, n));
+      if (hit) hit.n++; else count.push({ name: n, n: 1 });
+    }
+    count.sort((a, b) => b.n - a.n);
+    // Needs a clear winner: at least 2 laps and more than any other name.
+    return count[0] && count[0].n >= 2 && (!count[1] || count[0].n > count[1].n) ? count[0].name : null;
+  };
+  return stops.map(st => {
+    if (st.driver_change === true || st.lap_number == null) return st;
+    const before = majority(st.lap_number - RM_SWAP_WINDOW_LAPS + 1, st.lap_number);
+    const after = majority(st.lap_number + 1, st.lap_number + RM_SWAP_WINDOW_LAPS);
+    if (!before || !after || sameDriverName(before, after)) return st;
+    return { ...st, driver_change: true, driver_out: before, driver_in: after, swap_from_laps: true };
+  });
 }
 
 // Driver for each lap. Red Mist's per-lap driver name lags or sticks at
@@ -1495,12 +1549,13 @@ function rmDriverForLaps(carNumber, laps, lapRows, pitStops, finalDriver){
     return hits.length === 1 ? hits[0] : n;
   };
 
-  const stops = rmCarStops(carNumber, pitStops);
+  const stops = rmCarStops(carNumber, pitStops, lapRows);
   const segOf = lap => stops.filter(st => st.lap_number < lap).length;
   const segLaps = Array.from({ length: stops.length + 1 }, () => []);
   laps.forEach(l => segLaps[segOf(l.lap)].push(l.lap));
 
   const segDriver = [];
+  const perLap = new Set(); // segments assigned lap by lap (mostly unnamed)
   segLaps.forEach((ls, k) => {
     const before = k > 0 ? stops[k - 1] : null;
     let d = null;
@@ -1508,6 +1563,13 @@ function rmDriverForLaps(carNumber, laps, lapRows, pitStops, finalDriver){
     if (!d){
       const count = {};
       ls.forEach(L => { const n = canon(recorded[L]); if (n) count[n] = (count[n] || 0) + 1; });
+      const named = Object.values(count).reduce((a, b) => a + b, 0);
+      // Red Mist named a driver on under half this stint's laps (#11 COTA
+      // Sun laps 75-97: only lap 97, Curtis). Giving the whole stint to that
+      // one name credited Curtis with laps nobody was reported on - likely a
+      // driver whose helmet tag wasn't read (timing showed "none"). Those
+      // laps stay unassigned; the named ones keep their driver.
+      if (named && named * 2 < ls.length){ perLap.add(k); segDriver.push(null); return; }
       const top = Object.entries(count).sort((a, b) => b[1] - a[1])[0];
       if (top) d = top[0];
     }
@@ -1516,7 +1578,10 @@ function rmDriverForLaps(carNumber, laps, lapRows, pitStops, finalDriver){
     if (!d) d = segDriver[k - 1] || canon(finalDriver) || null;
     segDriver.push(d);
   });
-  return laps.map(l => segDriver[segOf(l.lap)]);
+  return laps.map(l => {
+    const k = segOf(l.lap);
+    return perLap.has(k) ? canon(recorded[l.lap]) || null : segDriver[k];
+  });
 }
 
 // Track-condition factor for one class: at any moment, the median of every
@@ -1550,6 +1615,7 @@ function rmConditionFactor(classCars, lapsByPos){
 // class saw — rain, heat, oil down — isn't counted against the driver.
 // Anything left after that is the driver's own, so a fade the field didn't
 // share does count as inconsistency.
+const RM_UNKNOWN_DRIVER = "Unknown driver";
 function rmDriverConsistency(ourNumbers, classification, lapsByPos, lapRows, pitStops, resultRows){
   const out = {};
   const factorByClass = {};
@@ -1561,7 +1627,9 @@ function rmDriverConsistency(ourNumbers, classification, lapsByPos, lapRows, pit
     const factor = factorFor(c.resultClass);
     const byDriver = {};
     laps.forEach((l, i) => {
-      const d = drivers[i]; if (!d) return;
+      // Laps timing reported no driver for are listed as their own row, so
+      // the seat time adds up and the engineer can assign them (Fix driver laps).
+      const d = drivers[i] || RM_UNKNOWN_DRIVER;
       const g = (byDriver[d] ||= { driver: d, laps: 0, times: [], ranges: [], seconds: 0 });
       g.laps++;
       g.seconds += l.lapTime || 0;
@@ -1575,7 +1643,7 @@ function rmDriverConsistency(ourNumbers, classification, lapsByPos, lapRows, pit
       const clean = med ? g.times.filter(t => t <= med * 1.10) : []; // traffic, off, incident, out-lap
       const avg = clean.length ? clean.reduce((a, b) => a + b, 0) / clean.length : null;
       const stdev = clean.length >= 3 ? Math.sqrt(clean.reduce((a, x) => a + (x - avg) ** 2, 0) / (clean.length - 1)) : null;
-      return { driver: g.driver, laps: g.laps, cleanLaps: clean.length, avg, stdev, ranges: g.ranges, seconds: g.seconds, adj: 4 }; // adj: summary version (4 = no rolling-median detrend)
+      return { driver: g.driver, laps: g.laps, cleanLaps: clean.length, avg, stdev, ranges: g.ranges, seconds: g.seconds, adj: 7 }; // adj: summary version (4 = no rolling-median detrend, 5 = swaps read from lap rows, 6 = unnamed laps unassigned, 7 = fastest-stop floor)
     });
   });
   return out;
@@ -1631,7 +1699,7 @@ function debriefCarStints(car, lapsByPos, lapRows, pitStops, finalDriver){
   const pitLaps = new Set(rmPitCycles(lapRows.filter(l => l.car_number === car.startNumber)).inLaps);
   pitStops.forEach(s => { if (s.car_number === car.startNumber) pitLaps.add(s.lap_number); });
   // Stint boundaries: the car's real stops only, each ending on its in-lap.
-  const stops = rmCarStops(car.startNumber, pitStops);
+  const stops = rmCarStops(car.startNumber, pitStops, lapRows);
   const endLaps = new Set(stops.length ? stops.map(s => s.lap_number) : [...pitLaps]);
 
   const stints = [];
@@ -3108,7 +3176,7 @@ async function loadRedmistArchive(race){
   // No summary yet, or one saved before fastest-stop / driver consistency
   // were added — build (and, for engineers, save) a fresh one.
   const dcEntries = summary ? Object.values(summary.driver_consistency || {}).flat() : [];
-  if (!summary || summary.driver_consistency == null || summary.pit_times == null || dcEntries.some(e => !e.ranges || e.seconds == null || e.adj !== 4)) return buildRedmistArchive(race, { save: state.isEngineer });
+  if (!summary || summary.driver_consistency == null || summary.pit_times == null || dcEntries.some(e => !e.ranges || e.seconds == null || e.adj !== 7)) return buildRedmistArchive(race, { save: state.isEngineer });
   return rmAssemble(rmClassification(resultRows), resultRows[0].session_name, summary);
 }
 
@@ -3230,16 +3298,26 @@ async function loadLivePitStopsForRace(race, carNumbers){
       .in("car_number", carNumbers).order("car_number").order("lap_number")),
     fetchAllRows(() => scope(supabase.from("redmist_flag_periods").select("flag, started_at, ended_at")).order("started_at")).catch(() => []),
   ]);
-  let kept = stops.filter(s => Number(s.pit_duration_ms) >= RM_MIN_PIT_MS);
+  // Every recorded stop is listed, so the count matches the overview's
+  // Total Pit Stops and Red Mist Desk. Previously stops under 15s were
+  // dropped as timing noise, but a real stop can read that short where the
+  // timing line runs through pit lane before the box (#77 COTA Sun: driver
+  // changes on laps 44 and 117 read 7.0s and 2.8s). Those stay in the list
+  // and are only left out of the average.
+  let kept = stops.filter(s => s.pit_duration_ms != null);
   if (!kept.length) return null;
 
-  const lapNums = [...new Set(kept.flatMap(s => [s.lap_number - 1, s.lap_number, s.lap_number + 1]))];
-  const laps = lapNums.length ? await fetchAllRows(() => scope(supabase.from("redmist_live_laps")
-    .select("car_number, lap_number, caution_lap, captured_at"))
-    .in("car_number", carNumbers).in("lap_number", lapNums)).catch(() => []) : [];
+  // All laps for these cars: lap times / caution around each stop, and the
+  // per-lap driver names that show which stops were driver changes.
+  const laps = await fetchAllRows(() => scope(supabase.from("redmist_live_laps")
+    .select("car_number, lap_number, caution_lap, captured_at, driver_name"))
+    .in("car_number", carNumbers).order("car_number").order("lap_number")).catch(() => []);
   kept = rmDropPostRaceStops(kept, laps, resultRows);
   if (!kept.length) return null;
   kept = rmAlignStopLaps(kept);
+  // Driver swaps the stop row missed (Desk import writes driver in = out).
+  kept = carNumbers.flatMap(n => rmMarkLapSwaps(String(n), kept.filter(s => String(s.car_number) === String(n)), laps))
+    .sort((a, b) => String(a.car_number).localeCompare(String(b.car_number)) || a.lap_number - b.lap_number);
   const lapAt = {};
   laps.forEach(l => { lapAt[`${l.car_number}|${l.lap_number}`] = l; });
 
@@ -3270,6 +3348,8 @@ async function loadLivePitStopsForRace(race, carNumbers){
       driverIn: s.driver_in || null,
       driverOut: s.driver_out || null,
       penalty: rmIsPenaltyStop(s),
+      // Red Mist's duration read impossibly short — listed, not averaged.
+      shortRead: Number(s.pit_duration_ms) < RM_MIN_PIT_MS,
     });
   });
   return { byCarNumber };
@@ -4067,7 +4147,7 @@ function syncHomeStandings(eventId, eventName, session){
   const hs = state.homeStandings;
   if (!hs || String(hs.eventId) !== String(eventId)){
     stopHomeStandings();
-    state.homeStandings = { eventId, eventName, session: key, field: [], stops: {}, quali: [], lastRace: null };
+    state.homeStandings = { eventId, eventName, session: key, field: [], stops: {}, quali: [], lastRace: null, savedRaces: [] };
     subscribeHomeStandings(eventId); // loads on SUBSCRIBED
     return;
   }
@@ -4075,10 +4155,15 @@ function syncHomeStandings(eventId, eventName, session){
   // A race session going inactive after its checkered: reload so the saved
   // final results take over from the live field straight away.
   const raceEnded = !sessionChanged && hs.session?.type === "Race" && hs.session.active && key && !key.active;
+  // Checkered just waved: reload so the saved final results (written by the
+  // poller at the flag) replace the raw live rows. Again a few seconds
+  // later in case the poller hasn't written them yet.
+  const raceCheckered = !sessionChanged && hs.session?.type === "Race" && Number(hs.session.flag) !== 5 && key && Number(key.flag) === 5;
   hs.eventName = eventName ?? hs.eventName;
   hs.session = key; // flag / active changes ride along without a refetch
   if (sessionChanged){ hs.field = []; hs.stops = {}; loadHomeStandings(); }
   else if (raceEnded) loadHomeStandings();
+  else if (raceCheckered){ loadHomeStandings(); setTimeout(() => { if (state.homeStandings === hs) loadHomeStandings(); }, 15000); }
 }
 
 function stopHomeStandings(){
@@ -4107,7 +4192,7 @@ function groupQualiSessions(rows){
 // Most recent race session with saved final results for this event.
 // Rows are normalised to the live-position field names the results panel
 // reads (laps -> last_lap_completed), stops come from the saved count.
-function latestSavedRace(rows){
+function groupSavedRaces(rows){
   const bySession = {};
   (rows || []).forEach(r => {
     const key = `${r.session_id}|${r.session_name}`;
@@ -4115,10 +4200,18 @@ function latestSavedRace(rows){
     g.rows.push({ ...r, last_lap_completed: r.laps });
     g.at = Math.max(g.at, new Date(r.checkered_at || r.updated_at || 0).getTime());
   });
-  const latest = Object.values(bySession).sort((a, b) => b.at - a.at)[0];
-  if (!latest) return null;
-  latest.stops = Object.fromEntries(latest.rows.map(r => [r.car_number, r.pit_stops ?? 0]));
-  return latest;
+  return Object.values(bySession).map(g => {
+    g.stops = Object.fromEntries(g.rows.map(r => [r.car_number, r.pit_stops ?? 0]));
+    return g;
+  });
+}
+function latestSavedRace(groups){
+  return [...(groups || [])].sort((a, b) => b.at - a.at)[0] || null;
+}
+// Saved final results for one specific Race session (the one Home is
+// showing at the checkered) — same corrected rows the race page uses.
+function savedRaceFor(hs, s){
+  return s ? (hs.savedRaces || []).find(g => g.id === s.id && g.name === s.name && g.rows.length) || null : null;
 }
 
 function countServiceStops(stops){
@@ -4147,7 +4240,8 @@ async function loadHomeStandings(){
     if (seq !== homeStandingsSeq || state.homeStandings !== hs) return;
     [quali, field, stops, results].forEach(r => { if (r.error) console.error("[home-standings] fetch failed:", r.error); });
     hs.quali = groupQualiSessions(quali.data);
-    hs.lastRace = latestSavedRace(results.data);
+    hs.savedRaces = groupSavedRaces(results.data);
+    hs.lastRace = latestSavedRace(hs.savedRaces);
     hs.field = field.data || [];
     hs.stops = countServiceStops(stops.data);
     if (state.page === "home") scheduleLiveRender();
@@ -4250,7 +4344,14 @@ function renderHomeStandings(){
   const panels = [];
 
   if (s && s.type === "Race" && s.active && hs.field.length){
-    panels.push(Number(s.flag) === 5
+    // At the checkered, use this session's saved final results (same source
+    // as the race page) — the raw live rows roll lap counters back, reshuffle
+    // class positions and count the drive to the paddock as a stop. Live
+    // rows only until the poller has written the results.
+    const saved = Number(s.flag) === 5 ? savedRaceFor(hs, s) : null;
+    panels.push(saved
+      ? renderFinalResultsPanel(who, saved.rows, saved.stops, s.name)
+      : Number(s.flag) === 5
       ? renderFinalResultsPanel(who, hs.field, hs.stops, s.name)
       : renderLiveStandingsTable(who, hs.field, hs.stops, { subtitle: s.name, finished: false, trendKey: paceTrendKey(hs.eventId, s.id, s.name) }));
   } else if (showSavedRace(hs)){
@@ -6043,15 +6144,24 @@ function renderArchiveResultsPanel(race){
     </div>`;
 }
 
-// Archived full-field standings: always shown in full, beneath the car
-// car tiles, ahead of the info chips and track map, rather than toggled
-// inside Race Overview.
+// Rows always shown while the race page's Final Results / archived Full-Field Standings are collapsed:
+// the top of the overall order, plus our own cars wherever they finished.
+const RESULTS_PREVIEW_ROWS = 5;
+
+// Archived full-field standings, beneath the car tiles, ahead of the info
+// chips and track map. Collapsed by default like the race page's Final
+// Results: top of the order + our cars, the rest behind the expand tile.
 function renderArchiveFullFieldPanel(race){
   const res = race?.archiveResults;
   if (state.archiveLoading || !res?.classification?.length) return "";
+  const raceId = String(race.id);
+  const expanded = state.expandedResultsSections.has(race.id);
+  let hiddenCount = 0;
   const fieldRows = res.classification.map((r,i) => {
     const isOurs = race.cars.some(c=>c.number===r.startNumber);
-    return `<tr style="${isOurs?`background:${T.gold}17;border-left:2px solid ${T.gold};`:""}">
+    const extra = i >= RESULTS_PREVIEW_ROWS && !isOurs;
+    if (extra) hiddenCount++;
+    return `<tr style="${isOurs?`background:${T.gold}17;border-left:2px solid ${T.gold};`:""}"${extra ? ` data-rf-more="1"` : ""}>
       <td class="num" style="white-space:nowrap;">P${i+1}${classPodiumTrophy(r.positionInClass, r.status !== "DNS" && r.numberOfLaps > 0)}</td>
       <td><span class="num">#${esc(r.startNumber)}</span> - <span style="font-weight:600;">${esc(r.name)}</span></td>
       <td class="num">${esc(res.intervals[r.startNumber] ?? "—")}</td>
@@ -6061,7 +6171,7 @@ function renderArchiveFullFieldPanel(race){
     </tr>`;
   }).join("");
   return `
-    <div class="results-panel ff-panel fade-in">
+    <div class="results-panel ff-panel fade-in${expanded ? "" : " rf-collapsed"}" data-results-race="${esc(raceId)}" data-rf-hidden="${hiddenCount}">
       <div style="margin-bottom:12px;"><span class="eyebrow" style="color:${T.gold};">Full-Field Standings</span></div>
       <div class="results-table-wrap">
       <table class="results-table archive-field">
@@ -6069,6 +6179,7 @@ function renderArchiveFullFieldPanel(race){
         <tbody>${fieldRows}</tbody>
       </table>
       </div>
+      ${resultsToggleHtml(raceId, expanded, hiddenCount)}
     </div>`;
 }
 
@@ -6464,6 +6575,11 @@ function classPodiumTrophy(classPos, started = true){
 
 function renderFinalResultsPanel(race, rows, stopCounts, subtitle){
   const ourNumbers = new Set(race.cars.map(c => c.number));
+  // Collapsible on the race page only (a real plan has an id; Home passes
+  // a bare { cars } and keeps the full table).
+  const collapseId = race.id != null ? String(race.id) : null;
+  const expanded = !collapseId || state.expandedResultsSections.has(race.id);
+  let hiddenCount = 0;
   const leaderLaps = rows.reduce((m, r) => Math.max(m, r.last_lap_completed || 0), 0);
   const classLeaderLaps = {};
   rows.forEach(r => { classLeaderLaps[r.class] = Math.max(classLeaderLaps[r.class] || 0, r.last_lap_completed || 0); });
@@ -6474,8 +6590,10 @@ function renderFinalResultsPanel(race, rows, stopCounts, subtitle){
     if (ap != null && bp != null && ap !== bp) return ap - bp;
     return (b.last_lap_completed || 0) - (a.last_lap_completed || 0);
   });
-  const body = sorted.map(r => {
+  const body = sorted.map((r, idx) => {
     const isOurs = ourNumbers.has(r.car_number);
+    const extra = collapseId && idx >= RESULTS_PREVIEW_ROWS && !isOurs;
+    if (extra) hiddenCount++;
     const status = finalResultStatus(r, leaderLaps);
     const badge = status ? `<span class="results-badge ${status === "DNS" ? "dns" : "dnf"}">${esc(status)}</span>` : "";
     // Class P1–P3 (cars that started) get a gold / silver / bronze trophy
@@ -6495,7 +6613,7 @@ function renderFinalResultsPanel(race, rows, stopCounts, subtitle){
     const gap = !started || cp === 1 ? "—"
       : classDiff ? esc(classDiff)
       : lapsDown > 0 ? `${lapsDown} lap${lapsDown === 1 ? "" : "s"}` : "—";
-    return `<tr ${tmRowAttrs(r.car_number, isOurs)}>
+    return `<tr ${tmRowAttrs(r.car_number, isOurs)}${extra ? ` data-rf-more="1"` : ""}>
       <td class="num">P${r.overall_position ?? "—"}</td>
       <td>${tmSwatch(r.car_number)}<span class="num">#${esc(r.car_number)}</span> - <span style="font-weight:600;">${esc(r.team_name || "—")}</span></td>
       <td class="num">${badge || fmtLapTime(rmTimeToSeconds(r.best_time))}</td>
@@ -6507,8 +6625,9 @@ function renderFinalResultsPanel(race, rows, stopCounts, subtitle){
         : ` <span style="color:var(--textFaint);">P${r.class_position}</span>`) : ""}</td>
     </tr>`;
   }).join("");
+  const toggle = collapseId ? resultsToggleHtml(collapseId, expanded, hiddenCount) : "";
   return `
-    <div class="results-panel live-panel fade-in">
+    <div class="results-panel live-panel fade-in${collapseId && !expanded ? " rf-collapsed" : ""}"${collapseId ? ` data-results-race="${esc(collapseId)}" data-rf-hidden="${hiddenCount}"` : ""}>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;flex-wrap:wrap;">
         <span class="eyebrow" style="color:var(--text);">🏁 Final Results</span>
         ${subtitle ? `<span style="font-family:'JetBrains Mono',monospace;font-size:10px;color:var(--textFaint);">${esc(subtitle)}</span>` : ""}
@@ -6519,6 +6638,7 @@ function renderFinalResultsPanel(race, rows, stopCounts, subtitle){
         <tbody>${body}</tbody>
       </table>
       </div>
+      ${toggle}
     </div>`;
 }
 function savedResultsPanel(race){
@@ -7286,7 +7406,7 @@ function pitCycleBlock(car){
   // and would badly skew it (a single 95-min outlier would dominate an
   // average of otherwise ~1-3 min stops). Computed before the row loop
   // since outlier coloring below compares each normal stop against it.
-  const clean = stops.filter(s => !s.redFlagOverlap && !s.needsReview && !s.penalty && s.pdmSeconds != null);
+  const clean = stops.filter(s => !s.redFlagOverlap && !s.needsReview && !s.penalty && !s.shortRead && s.pdmSeconds != null);
   const avgSeconds = clean.length ? clean.reduce((a,s)=>a+s.pdmSeconds,0)/clean.length : null;
 
   const rows = stops.map(s => {
@@ -7306,12 +7426,20 @@ function pitCycleBlock(car){
     // from the previous stop.
     // Driver change: outgoing -> incoming. The outgoing driver is the stop's
     // own driver_out when recorded, else whoever got in at the previous stop.
+    // A side timing didn't report (blank driver name, e.g. #11 COTA Sun laps
+    // 74-96) shows as "?" - same as Red Mist Desk - rather than hiding the
+    // known side or borrowing a name from another stop.
     const prev = stops[stops.indexOf(s) - 1];
     const out = s.driverOut || prev?.driverIn || null;
-    const changed = !s.penalty && !!(out && s.driverIn && !sameDriverName(out, s.driverIn));
+    const inn = s.driverIn || null;
+    const unknownSide = `<span style="color:var(--textFaint);" title="Driver not reported by timing">?</span>`;
+    const arrow = `<span style="color:var(--textFaint);margin:0 2px;">→</span>`;
+    const changed = !s.penalty && !!(out && inn && !sameDriverName(out, inn));
     const driverCell = changed
-      ? `<span style="color:var(--textFaint);">${pitDriverName(out)}</span> <span style="color:var(--textFaint);margin:0 2px;">→</span> <span style="color:var(--text);">${pitDriverName(s.driverIn)}</span>`
-      : pitDriverName(s.driverIn);
+      ? `<span style="color:var(--textFaint);">${pitDriverName(out)}</span> ${arrow} <span style="color:var(--text);">${pitDriverName(inn)}</span>`
+      : !s.penalty && out && !inn ? `<span style="color:var(--textFaint);">${pitDriverName(out)}</span> ${arrow} ${unknownSide}`
+      : !s.penalty && !out && inn && prev ? `${unknownSide} ${arrow} <span style="color:var(--text);">${pitDriverName(inn)}</span>`
+      : pitDriverName(inn || out);
 
     // Flag column: mutually exclusive text label - a stop overlapping a red
     // flag shows "Red Flag" and nothing else; caution (yellow) shows
@@ -7639,7 +7767,7 @@ function carPlanSection(cp, plan, archived){
       ${archived ? `<div class="arch-dash">${archiveCarHeaderBlock(car)}${racePaceBlock(cp)}<div class="arch-split">${raceSummaryBlock(cp)}${pitCycleBlock(car)}</div>${competitorPitTimesPanel(race, car.number)}</div>` : ""}
       ${hasLiveTiming ? liveTimingBlock(car) : ""}
 
-      ${archived ? stintSectionOpen(car, stints, cp) : ""}
+      ${!archived ? `
       <div class="timeline">
         ${stints.map((s,i)=>{
           if (s.removed || s.negligibleFinal) return "";
@@ -7812,7 +7940,7 @@ function carPlanSection(cp, plan, archived){
           </div>`;
         }).join("")}
       </div>` : ""}
-      ${archived ? `</div></div>` : ""}
+      ` : "" /* archived: no Stints section — Driver Seat Time covers it */}
       </div>`}
     </div>`;
 }
@@ -7821,24 +7949,6 @@ function carPlanSection(cp, plan, archived){
 // saved as before (kept for diagnosing the stint process) — flip to true to
 // show it again.
 const SHOW_STINT_ADJUSTMENTS = false;
-
-// Archived tiles: header for the collapsible Stints section. Opens a
-// wrapper that carPlanSection() closes after the adjustment log. Toggled
-// in place (toggleStintSection) rather than through render(), so opening
-// it doesn't jump the page.
-function stintSectionOpen(car, stints, cp){
-  const open = state.expandedStintSections.has(car.id);
-  const n = stints.filter(s => !s.removed && !s.negligibleFinal).length;
-  const adj = SHOW_STINT_ADJUSTMENTS ? (cp.log || []).length : 0;
-  const meta = `${n} stint${n === 1 ? "" : "s"}${adj ? ` · ${adj} adjustment${adj === 1 ? "" : "s"}` : ""}`;
-  return `
-      <div class="stint-section ${open ? "open" : ""}" data-car="${car.id}">
-        <div class="stint-section-head" data-act="toggle-stint-section" data-car="${car.id}" role="button" tabindex="0" aria-expanded="${open}">
-          <span class="fin-label" style="margin:0;">${icon("clock",12)} ${adj ? "Stints &amp; Adjustments" : "Stints"}</span>
-          <span class="meta">${meta}<span class="chev" style="display:flex;">${icon(open ? "chevronUp" : "chevronDown", 16)}</span></span>
-        </div>
-        <div class="stint-section-body">`;
-}
 
 // Archived races, engineers only: collapsible Race Debrief for the race's
 // own session — every Kingpin car plus the class pace chart. Sits between
@@ -7901,16 +8011,32 @@ function toggleDebriefSection(raceId){
   if (open) fillDebriefSection(race.id);
 }
 
-function toggleStintSection(carId){
-  const open = !state.expandedStintSections.has(carId);
-  if (open) state.expandedStintSections.add(carId); else state.expandedStintSections.delete(carId);
-  const sec = [...document.querySelectorAll(".stint-section")].find(el => el.getAttribute("data-car") === carId);
-  if (!sec){ render(); return; }
-  sec.classList.toggle("open", open);
-  const head = sec.querySelector(".stint-section-head");
-  if (head) head.setAttribute("aria-expanded", String(open));
-  const chev = sec.querySelector(".stint-section-head .chev");
-  if (chev) chev.innerHTML = icon(open ? "chevronUp" : "chevronDown", 16);
+// Expand / collapse tile under a collapsible results table (Final Results,
+// archived Full-Field Standings). Nothing to fold -> no tile.
+function resultsToggleHtml(raceId, expanded, hiddenCount){
+  if (!hiddenCount) return "";
+  return `<div class="rf-toggle" data-act="toggle-results-section" data-race="${esc(raceId)}" role="button" tabindex="0" aria-expanded="${expanded}">
+        <span class="rf-label">${expanded ? "Collapse results" : `Expand results · ${hiddenCount} more`}</span>
+        <span class="chev" style="display:flex;">${icon(expanded ? "chevronUp" : "chevronDown", 14)}</span>
+      </div>`;
+}
+
+// Race page Final Results / archived Full-Field Standings: fold / unfold in place (no render, no scroll jump).
+function toggleResultsSection(raceId){
+  const race = state.races.find(r => String(r.id) === String(raceId));
+  if (!race) return;
+  const open = !state.expandedResultsSections.has(race.id);
+  if (open) state.expandedResultsSections.add(race.id); else state.expandedResultsSections.delete(race.id);
+  const panels = [...document.querySelectorAll(".results-panel[data-results-race]")].filter(el => el.getAttribute("data-results-race") === String(race.id));
+  if (!panels.length){ render(); return; }
+  panels.forEach(panel => {
+    panel.classList.toggle("rf-collapsed", !open);
+    const t = panel.querySelector(".rf-toggle");
+    if (!t) return;
+    t.setAttribute("aria-expanded", String(open));
+    t.querySelector(".rf-label").textContent = open ? "Collapse results" : `Expand results · ${panel.getAttribute("data-rf-hidden")} more`;
+    t.querySelector(".chev").innerHTML = icon(open ? "chevronUp" : "chevronDown", 14);
+  });
 }
 
 function renderConfirmModal(){
@@ -8431,8 +8557,8 @@ async function handleAction(act, el){
       await toggleStintFlag(el.getAttribute("data-car"), +el.getAttribute("data-stint"), el.getAttribute("data-flag"));
       break;
     }
-    case "toggle-stint-section": {
-      toggleStintSection(el.getAttribute("data-car"));
+    case "toggle-results-section": {
+      toggleResultsSection(el.getAttribute("data-race"));
       break;
     }
     case "toggle-debrief-section": {
@@ -8658,7 +8784,6 @@ async function openRace(race){
   };
   state.finishDrafts = {};
   state.expandedCarPlans = new Set();
-  state.expandedStintSections = new Set();
   state.expandedDebriefSections = new Set();
   state.addingReserve = new Set();
   state.reserveDraft = {};

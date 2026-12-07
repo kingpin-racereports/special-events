@@ -67,7 +67,10 @@
 
   /* ---- Home ---- */
   .home-wrap{min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:40px 24px;}
-  .home-main{flex:1;width:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;}
+  /* Top-anchored, not vertically centred: the event standings load a moment
+     after the page, and centring made everything jump up when they arrived.
+     Content now sits where it ends up anyway; tables fill in below it. */
+  .home-main{flex:1;width:100%;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;}
   .races-strip{width:100%;max-width:768px;margin-bottom:40px;}
   /* Live event standings on Home — same width rules as the races strip.
      Qualifying sessions sit side by side once there's room for two. */
@@ -1314,6 +1317,7 @@ function rmAvgLaps(classification, lapsByPos){
 
 // ---- Archive extras: fastest lap, fastest stops, per-driver consistency ----
 const RM_MIN_PIT_MS = 15000; // shorter "stops" are drive-throughs / timing noise
+const RM_MIN_SERVICE_STOP_MS = 35000; // fastest-stop stats: below this a "stop" is a drive-through (pit-lane transit alone)
 
 // Stops that served a penalty (drive-through / stop-and-go), marked by the
 // archive backfill from Red Mist's control log or the track's drive-through
@@ -1433,7 +1437,12 @@ function rmFastestStops(classification, pitStops, lapRows, redPeriods){
     .filter(s => clsByNum[s.car_number]?.resultClass === "GTO" && !inRed(s))
     .map(s => Number(s.pit_duration_ms)).filter(ms => ms >= RM_MIN_PIT_MS).sort((a, b) => a - b);
   const typicalMs = gtoMs.length ? gtoMs[Math.floor(gtoMs.length / 2)] : 0;
-  const floorMs = Math.max(RM_MIN_PIT_MS, typicalMs * 0.3);
+  // Also never under RM_MIN_SERVICE_STOP_MS: driving through pit lane alone
+  // takes ~24-41s at COTA (pit-lane time minus time stationary, across the
+  // field), so a shorter "stop" is a drive-through or a bad reading, not a
+  // fastest stop (#97 COTA Sun lap 13: 28s, two laps after a 40s stop under
+  // the opening caution - likely a drive-through penalty).
+  const floorMs = Math.max(RM_MIN_PIT_MS, RM_MIN_SERVICE_STOP_MS, typicalMs * 0.3);
   let plain = null, dc = null;
   pitStops.forEach(s => {
     const c = clsByNum[s.car_number];
@@ -1546,6 +1555,7 @@ function rmDriverForLaps(carNumber, laps, lapRows, pitStops, finalDriver){
   laps.forEach(l => segLaps[segOf(l.lap)].push(l.lap));
 
   const segDriver = [];
+  const perLap = new Set(); // segments assigned lap by lap (mostly unnamed)
   segLaps.forEach((ls, k) => {
     const before = k > 0 ? stops[k - 1] : null;
     let d = null;
@@ -1553,6 +1563,13 @@ function rmDriverForLaps(carNumber, laps, lapRows, pitStops, finalDriver){
     if (!d){
       const count = {};
       ls.forEach(L => { const n = canon(recorded[L]); if (n) count[n] = (count[n] || 0) + 1; });
+      const named = Object.values(count).reduce((a, b) => a + b, 0);
+      // Red Mist named a driver on under half this stint's laps (#11 COTA
+      // Sun laps 75-97: only lap 97, Curtis). Giving the whole stint to that
+      // one name credited Curtis with laps nobody was reported on - likely a
+      // driver whose helmet tag wasn't read (timing showed "none"). Those
+      // laps stay unassigned; the named ones keep their driver.
+      if (named && named * 2 < ls.length){ perLap.add(k); segDriver.push(null); return; }
       const top = Object.entries(count).sort((a, b) => b[1] - a[1])[0];
       if (top) d = top[0];
     }
@@ -1561,7 +1578,10 @@ function rmDriverForLaps(carNumber, laps, lapRows, pitStops, finalDriver){
     if (!d) d = segDriver[k - 1] || canon(finalDriver) || null;
     segDriver.push(d);
   });
-  return laps.map(l => segDriver[segOf(l.lap)]);
+  return laps.map(l => {
+    const k = segOf(l.lap);
+    return perLap.has(k) ? canon(recorded[l.lap]) || null : segDriver[k];
+  });
 }
 
 // Track-condition factor for one class: at any moment, the median of every
@@ -1595,6 +1615,7 @@ function rmConditionFactor(classCars, lapsByPos){
 // class saw — rain, heat, oil down — isn't counted against the driver.
 // Anything left after that is the driver's own, so a fade the field didn't
 // share does count as inconsistency.
+const RM_UNKNOWN_DRIVER = "Unknown driver";
 function rmDriverConsistency(ourNumbers, classification, lapsByPos, lapRows, pitStops, resultRows){
   const out = {};
   const factorByClass = {};
@@ -1606,7 +1627,9 @@ function rmDriverConsistency(ourNumbers, classification, lapsByPos, lapRows, pit
     const factor = factorFor(c.resultClass);
     const byDriver = {};
     laps.forEach((l, i) => {
-      const d = drivers[i]; if (!d) return;
+      // Laps timing reported no driver for are listed as their own row, so
+      // the seat time adds up and the engineer can assign them (Fix driver laps).
+      const d = drivers[i] || RM_UNKNOWN_DRIVER;
       const g = (byDriver[d] ||= { driver: d, laps: 0, times: [], ranges: [], seconds: 0 });
       g.laps++;
       g.seconds += l.lapTime || 0;
@@ -1620,7 +1643,7 @@ function rmDriverConsistency(ourNumbers, classification, lapsByPos, lapRows, pit
       const clean = med ? g.times.filter(t => t <= med * 1.10) : []; // traffic, off, incident, out-lap
       const avg = clean.length ? clean.reduce((a, b) => a + b, 0) / clean.length : null;
       const stdev = clean.length >= 3 ? Math.sqrt(clean.reduce((a, x) => a + (x - avg) ** 2, 0) / (clean.length - 1)) : null;
-      return { driver: g.driver, laps: g.laps, cleanLaps: clean.length, avg, stdev, ranges: g.ranges, seconds: g.seconds, adj: 5 }; // adj: summary version (4 = no rolling-median detrend, 5 = swaps read from lap rows)
+      return { driver: g.driver, laps: g.laps, cleanLaps: clean.length, avg, stdev, ranges: g.ranges, seconds: g.seconds, adj: 7 }; // adj: summary version (4 = no rolling-median detrend, 5 = swaps read from lap rows, 6 = unnamed laps unassigned, 7 = fastest-stop floor)
     });
   });
   return out;
@@ -3153,7 +3176,7 @@ async function loadRedmistArchive(race){
   // No summary yet, or one saved before fastest-stop / driver consistency
   // were added — build (and, for engineers, save) a fresh one.
   const dcEntries = summary ? Object.values(summary.driver_consistency || {}).flat() : [];
-  if (!summary || summary.driver_consistency == null || summary.pit_times == null || dcEntries.some(e => !e.ranges || e.seconds == null || e.adj !== 5)) return buildRedmistArchive(race, { save: state.isEngineer });
+  if (!summary || summary.driver_consistency == null || summary.pit_times == null || dcEntries.some(e => !e.ranges || e.seconds == null || e.adj !== 7)) return buildRedmistArchive(race, { save: state.isEngineer });
   return rmAssemble(rmClassification(resultRows), resultRows[0].session_name, summary);
 }
 
@@ -3275,16 +3298,26 @@ async function loadLivePitStopsForRace(race, carNumbers){
       .in("car_number", carNumbers).order("car_number").order("lap_number")),
     fetchAllRows(() => scope(supabase.from("redmist_flag_periods").select("flag, started_at, ended_at")).order("started_at")).catch(() => []),
   ]);
-  let kept = stops.filter(s => Number(s.pit_duration_ms) >= RM_MIN_PIT_MS);
+  // Every recorded stop is listed, so the count matches the overview's
+  // Total Pit Stops and Red Mist Desk. Previously stops under 15s were
+  // dropped as timing noise, but a real stop can read that short where the
+  // timing line runs through pit lane before the box (#77 COTA Sun: driver
+  // changes on laps 44 and 117 read 7.0s and 2.8s). Those stay in the list
+  // and are only left out of the average.
+  let kept = stops.filter(s => s.pit_duration_ms != null);
   if (!kept.length) return null;
 
-  const lapNums = [...new Set(kept.flatMap(s => [s.lap_number - 1, s.lap_number, s.lap_number + 1]))];
-  const laps = lapNums.length ? await fetchAllRows(() => scope(supabase.from("redmist_live_laps")
-    .select("car_number, lap_number, caution_lap, captured_at"))
-    .in("car_number", carNumbers).in("lap_number", lapNums)).catch(() => []) : [];
+  // All laps for these cars: lap times / caution around each stop, and the
+  // per-lap driver names that show which stops were driver changes.
+  const laps = await fetchAllRows(() => scope(supabase.from("redmist_live_laps")
+    .select("car_number, lap_number, caution_lap, captured_at, driver_name"))
+    .in("car_number", carNumbers).order("car_number").order("lap_number")).catch(() => []);
   kept = rmDropPostRaceStops(kept, laps, resultRows);
   if (!kept.length) return null;
   kept = rmAlignStopLaps(kept);
+  // Driver swaps the stop row missed (Desk import writes driver in = out).
+  kept = carNumbers.flatMap(n => rmMarkLapSwaps(String(n), kept.filter(s => String(s.car_number) === String(n)), laps))
+    .sort((a, b) => String(a.car_number).localeCompare(String(b.car_number)) || a.lap_number - b.lap_number);
   const lapAt = {};
   laps.forEach(l => { lapAt[`${l.car_number}|${l.lap_number}`] = l; });
 
@@ -3315,6 +3348,8 @@ async function loadLivePitStopsForRace(race, carNumbers){
       driverIn: s.driver_in || null,
       driverOut: s.driver_out || null,
       penalty: rmIsPenaltyStop(s),
+      // Red Mist's duration read impossibly short — listed, not averaged.
+      shortRead: Number(s.pit_duration_ms) < RM_MIN_PIT_MS,
     });
   });
   return { byCarNumber };
@@ -7371,7 +7406,7 @@ function pitCycleBlock(car){
   // and would badly skew it (a single 95-min outlier would dominate an
   // average of otherwise ~1-3 min stops). Computed before the row loop
   // since outlier coloring below compares each normal stop against it.
-  const clean = stops.filter(s => !s.redFlagOverlap && !s.needsReview && !s.penalty && s.pdmSeconds != null);
+  const clean = stops.filter(s => !s.redFlagOverlap && !s.needsReview && !s.penalty && !s.shortRead && s.pdmSeconds != null);
   const avgSeconds = clean.length ? clean.reduce((a,s)=>a+s.pdmSeconds,0)/clean.length : null;
 
   const rows = stops.map(s => {
@@ -7391,12 +7426,20 @@ function pitCycleBlock(car){
     // from the previous stop.
     // Driver change: outgoing -> incoming. The outgoing driver is the stop's
     // own driver_out when recorded, else whoever got in at the previous stop.
+    // A side timing didn't report (blank driver name, e.g. #11 COTA Sun laps
+    // 74-96) shows as "?" - same as Red Mist Desk - rather than hiding the
+    // known side or borrowing a name from another stop.
     const prev = stops[stops.indexOf(s) - 1];
     const out = s.driverOut || prev?.driverIn || null;
-    const changed = !s.penalty && !!(out && s.driverIn && !sameDriverName(out, s.driverIn));
+    const inn = s.driverIn || null;
+    const unknownSide = `<span style="color:var(--textFaint);" title="Driver not reported by timing">?</span>`;
+    const arrow = `<span style="color:var(--textFaint);margin:0 2px;">→</span>`;
+    const changed = !s.penalty && !!(out && inn && !sameDriverName(out, inn));
     const driverCell = changed
-      ? `<span style="color:var(--textFaint);">${pitDriverName(out)}</span> <span style="color:var(--textFaint);margin:0 2px;">→</span> <span style="color:var(--text);">${pitDriverName(s.driverIn)}</span>`
-      : pitDriverName(s.driverIn);
+      ? `<span style="color:var(--textFaint);">${pitDriverName(out)}</span> ${arrow} <span style="color:var(--text);">${pitDriverName(inn)}</span>`
+      : !s.penalty && out && !inn ? `<span style="color:var(--textFaint);">${pitDriverName(out)}</span> ${arrow} ${unknownSide}`
+      : !s.penalty && !out && inn && prev ? `${unknownSide} ${arrow} <span style="color:var(--text);">${pitDriverName(inn)}</span>`
+      : pitDriverName(inn || out);
 
     // Flag column: mutually exclusive text label - a stop overlapping a red
     // flag shows "Red Flag" and nothing else; caution (yellow) shows
