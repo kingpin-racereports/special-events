@@ -503,6 +503,11 @@
   .stint-section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;border-radius:12px;background:var(--panel);border:1px solid var(--border);padding:12px 16px;cursor:pointer;user-select:none;}
   .stint-section-head .meta{font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--textFaint);display:flex;align-items:center;gap:10px;}
   .stint-section-body{display:none;margin-top:12px;}
+  /* Race page Final Results: collapsed shows a preview (top of the field +
+     our cars); the rest folds behind the expand tile. */
+  .results-panel.rf-collapsed tr[data-rf-more]{display:none;}
+  .rf-toggle{display:flex;align-items:center;justify-content:center;gap:8px;margin-top:10px;padding:10px 16px;border-radius:10px;background:var(--panel);border:1px solid var(--border);cursor:pointer;user-select:none;font-family:'JetBrains Mono',monospace;font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:var(--textMuted);}
+  .rf-toggle:hover{color:var(--text);}
   .stint-section.open .stint-section-body{display:block;}
   .log-head .lbl{font-family:'JetBrains Mono',monospace;font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:var(--textFaint);}
   .log-clear{background:none;border:none;color:var(--textFaint);font-size:11px;font-family:'JetBrains Mono',monospace;text-transform:uppercase;letter-spacing:0.06em;}
@@ -854,6 +859,7 @@ let state = {
   openStintNotes: new Set(), // UI-only: which stint rows have their note field expanded
   expandedCarPlans: new Set(), // UI-only: which cars' plan sections are expanded (archive view — collapsed by default)
   expandedStintSections: new Set(), // UI-only: archived car tiles whose Stints section is open (collapsed by default)
+  expandedResultsSections: new Set(), // UI-only: race ids whose Final Results table is expanded (race page — collapsed by default)
   expandedDebriefSections: new Set(), // UI-only: archived race ids whose Race Debrief section is open (engineers, collapsed by default)
   addingReserve: new Set(), // UI-only: which cars currently have the "Add Reserve Driver" input open
   reserveDraft: {}, // UI-only: in-progress reserve driver name per car id, keyed by car.id
@@ -4067,7 +4073,7 @@ function syncHomeStandings(eventId, eventName, session){
   const hs = state.homeStandings;
   if (!hs || String(hs.eventId) !== String(eventId)){
     stopHomeStandings();
-    state.homeStandings = { eventId, eventName, session: key, field: [], stops: {}, quali: [], lastRace: null };
+    state.homeStandings = { eventId, eventName, session: key, field: [], stops: {}, quali: [], lastRace: null, savedRaces: [] };
     subscribeHomeStandings(eventId); // loads on SUBSCRIBED
     return;
   }
@@ -4075,10 +4081,15 @@ function syncHomeStandings(eventId, eventName, session){
   // A race session going inactive after its checkered: reload so the saved
   // final results take over from the live field straight away.
   const raceEnded = !sessionChanged && hs.session?.type === "Race" && hs.session.active && key && !key.active;
+  // Checkered just waved: reload so the saved final results (written by the
+  // poller at the flag) replace the raw live rows. Again a few seconds
+  // later in case the poller hasn't written them yet.
+  const raceCheckered = !sessionChanged && hs.session?.type === "Race" && Number(hs.session.flag) !== 5 && key && Number(key.flag) === 5;
   hs.eventName = eventName ?? hs.eventName;
   hs.session = key; // flag / active changes ride along without a refetch
   if (sessionChanged){ hs.field = []; hs.stops = {}; loadHomeStandings(); }
   else if (raceEnded) loadHomeStandings();
+  else if (raceCheckered){ loadHomeStandings(); setTimeout(() => { if (state.homeStandings === hs) loadHomeStandings(); }, 15000); }
 }
 
 function stopHomeStandings(){
@@ -4107,7 +4118,7 @@ function groupQualiSessions(rows){
 // Most recent race session with saved final results for this event.
 // Rows are normalised to the live-position field names the results panel
 // reads (laps -> last_lap_completed), stops come from the saved count.
-function latestSavedRace(rows){
+function groupSavedRaces(rows){
   const bySession = {};
   (rows || []).forEach(r => {
     const key = `${r.session_id}|${r.session_name}`;
@@ -4115,10 +4126,18 @@ function latestSavedRace(rows){
     g.rows.push({ ...r, last_lap_completed: r.laps });
     g.at = Math.max(g.at, new Date(r.checkered_at || r.updated_at || 0).getTime());
   });
-  const latest = Object.values(bySession).sort((a, b) => b.at - a.at)[0];
-  if (!latest) return null;
-  latest.stops = Object.fromEntries(latest.rows.map(r => [r.car_number, r.pit_stops ?? 0]));
-  return latest;
+  return Object.values(bySession).map(g => {
+    g.stops = Object.fromEntries(g.rows.map(r => [r.car_number, r.pit_stops ?? 0]));
+    return g;
+  });
+}
+function latestSavedRace(groups){
+  return [...(groups || [])].sort((a, b) => b.at - a.at)[0] || null;
+}
+// Saved final results for one specific Race session (the one Home is
+// showing at the checkered) — same corrected rows the race page uses.
+function savedRaceFor(hs, s){
+  return s ? (hs.savedRaces || []).find(g => g.id === s.id && g.name === s.name && g.rows.length) || null : null;
 }
 
 function countServiceStops(stops){
@@ -4147,7 +4166,8 @@ async function loadHomeStandings(){
     if (seq !== homeStandingsSeq || state.homeStandings !== hs) return;
     [quali, field, stops, results].forEach(r => { if (r.error) console.error("[home-standings] fetch failed:", r.error); });
     hs.quali = groupQualiSessions(quali.data);
-    hs.lastRace = latestSavedRace(results.data);
+    hs.savedRaces = groupSavedRaces(results.data);
+    hs.lastRace = latestSavedRace(hs.savedRaces);
     hs.field = field.data || [];
     hs.stops = countServiceStops(stops.data);
     if (state.page === "home") scheduleLiveRender();
@@ -4250,7 +4270,14 @@ function renderHomeStandings(){
   const panels = [];
 
   if (s && s.type === "Race" && s.active && hs.field.length){
-    panels.push(Number(s.flag) === 5
+    // At the checkered, use this session's saved final results (same source
+    // as the race page) — the raw live rows roll lap counters back, reshuffle
+    // class positions and count the drive to the paddock as a stop. Live
+    // rows only until the poller has written the results.
+    const saved = Number(s.flag) === 5 ? savedRaceFor(hs, s) : null;
+    panels.push(saved
+      ? renderFinalResultsPanel(who, saved.rows, saved.stops, s.name)
+      : Number(s.flag) === 5
       ? renderFinalResultsPanel(who, hs.field, hs.stops, s.name)
       : renderLiveStandingsTable(who, hs.field, hs.stops, { subtitle: s.name, finished: false, trendKey: paceTrendKey(hs.eventId, s.id, s.name) }));
   } else if (showSavedRace(hs)){
@@ -6462,8 +6489,17 @@ function classPodiumTrophy(classPos, started = true){
   return `<span style="display:inline-flex;vertical-align:-2px;margin-left:5px;color:${podiumColor(cp)};" title="Class P${cp}">${icon("trophy",13)}</span>`;
 }
 
+// Rows always shown while the race page's Final Results are collapsed:
+// the top of the overall order, plus our own cars wherever they finished.
+const RESULTS_PREVIEW_ROWS = 5;
+
 function renderFinalResultsPanel(race, rows, stopCounts, subtitle){
   const ourNumbers = new Set(race.cars.map(c => c.number));
+  // Collapsible on the race page only (a real plan has an id; Home passes
+  // a bare { cars } and keeps the full table).
+  const collapseId = race.id != null ? String(race.id) : null;
+  const expanded = !collapseId || state.expandedResultsSections.has(race.id);
+  let hiddenCount = 0;
   const leaderLaps = rows.reduce((m, r) => Math.max(m, r.last_lap_completed || 0), 0);
   const classLeaderLaps = {};
   rows.forEach(r => { classLeaderLaps[r.class] = Math.max(classLeaderLaps[r.class] || 0, r.last_lap_completed || 0); });
@@ -6474,8 +6510,10 @@ function renderFinalResultsPanel(race, rows, stopCounts, subtitle){
     if (ap != null && bp != null && ap !== bp) return ap - bp;
     return (b.last_lap_completed || 0) - (a.last_lap_completed || 0);
   });
-  const body = sorted.map(r => {
+  const body = sorted.map((r, idx) => {
     const isOurs = ourNumbers.has(r.car_number);
+    const extra = collapseId && idx >= RESULTS_PREVIEW_ROWS && !isOurs;
+    if (extra) hiddenCount++;
     const status = finalResultStatus(r, leaderLaps);
     const badge = status ? `<span class="results-badge ${status === "DNS" ? "dns" : "dnf"}">${esc(status)}</span>` : "";
     // Class P1–P3 (cars that started) get a gold / silver / bronze trophy
@@ -6495,7 +6533,7 @@ function renderFinalResultsPanel(race, rows, stopCounts, subtitle){
     const gap = !started || cp === 1 ? "—"
       : classDiff ? esc(classDiff)
       : lapsDown > 0 ? `${lapsDown} lap${lapsDown === 1 ? "" : "s"}` : "—";
-    return `<tr ${tmRowAttrs(r.car_number, isOurs)}>
+    return `<tr ${tmRowAttrs(r.car_number, isOurs)}${extra ? ` data-rf-more="1"` : ""}>
       <td class="num">P${r.overall_position ?? "—"}</td>
       <td>${tmSwatch(r.car_number)}<span class="num">#${esc(r.car_number)}</span> - <span style="font-weight:600;">${esc(r.team_name || "—")}</span></td>
       <td class="num">${badge || fmtLapTime(rmTimeToSeconds(r.best_time))}</td>
@@ -6507,8 +6545,13 @@ function renderFinalResultsPanel(race, rows, stopCounts, subtitle){
         : ` <span style="color:var(--textFaint);">P${r.class_position}</span>`) : ""}</td>
     </tr>`;
   }).join("");
+  const toggle = collapseId && hiddenCount
+    ? `<div class="rf-toggle" data-act="toggle-results-section" data-race="${esc(collapseId)}" role="button" tabindex="0" aria-expanded="${expanded}">
+        <span class="rf-label">${expanded ? "Collapse results" : `Expand results · ${hiddenCount} more`}</span>
+        <span class="chev" style="display:flex;">${icon(expanded ? "chevronUp" : "chevronDown", 14)}</span>
+      </div>` : "";
   return `
-    <div class="results-panel live-panel fade-in">
+    <div class="results-panel live-panel fade-in${collapseId && !expanded ? " rf-collapsed" : ""}"${collapseId ? ` data-results-race="${esc(collapseId)}" data-rf-hidden="${hiddenCount}"` : ""}>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;flex-wrap:wrap;">
         <span class="eyebrow" style="color:var(--text);">🏁 Final Results</span>
         ${subtitle ? `<span style="font-family:'JetBrains Mono',monospace;font-size:10px;color:var(--textFaint);">${esc(subtitle)}</span>` : ""}
@@ -6519,6 +6562,7 @@ function renderFinalResultsPanel(race, rows, stopCounts, subtitle){
         <tbody>${body}</tbody>
       </table>
       </div>
+      ${toggle}
     </div>`;
 }
 function savedResultsPanel(race){
@@ -7901,6 +7945,24 @@ function toggleDebriefSection(raceId){
   if (open) fillDebriefSection(race.id);
 }
 
+// Race page Final Results: fold / unfold in place (no render, no scroll jump).
+function toggleResultsSection(raceId){
+  const race = state.races.find(r => String(r.id) === String(raceId));
+  if (!race) return;
+  const open = !state.expandedResultsSections.has(race.id);
+  if (open) state.expandedResultsSections.add(race.id); else state.expandedResultsSections.delete(race.id);
+  const panels = [...document.querySelectorAll(".results-panel[data-results-race]")].filter(el => el.getAttribute("data-results-race") === String(race.id));
+  if (!panels.length){ render(); return; }
+  panels.forEach(panel => {
+    panel.classList.toggle("rf-collapsed", !open);
+    const t = panel.querySelector(".rf-toggle");
+    if (!t) return;
+    t.setAttribute("aria-expanded", String(open));
+    t.querySelector(".rf-label").textContent = open ? "Collapse results" : `Expand results · ${panel.getAttribute("data-rf-hidden")} more`;
+    t.querySelector(".chev").innerHTML = icon(open ? "chevronUp" : "chevronDown", 14);
+  });
+}
+
 function toggleStintSection(carId){
   const open = !state.expandedStintSections.has(carId);
   if (open) state.expandedStintSections.add(carId); else state.expandedStintSections.delete(carId);
@@ -8433,6 +8495,10 @@ async function handleAction(act, el){
     }
     case "toggle-stint-section": {
       toggleStintSection(el.getAttribute("data-car"));
+      break;
+    }
+    case "toggle-results-section": {
+      toggleResultsSection(el.getAttribute("data-race"));
       break;
     }
     case "toggle-debrief-section": {
