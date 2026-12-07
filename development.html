@@ -858,7 +858,6 @@ let state = {
   finishDrafts: {},
   openStintNotes: new Set(), // UI-only: which stint rows have their note field expanded
   expandedCarPlans: new Set(), // UI-only: which cars' plan sections are expanded (archive view — collapsed by default)
-  expandedStintSections: new Set(), // UI-only: archived car tiles whose Stints section is open (collapsed by default)
   expandedResultsSections: new Set(), // UI-only: race ids whose Final Results table is expanded (race page — collapsed by default)
   expandedDebriefSections: new Set(), // UI-only: archived race ids whose Race Debrief section is open (engineers, collapsed by default)
   addingReserve: new Set(), // UI-only: which cars currently have the "Add Reserve Driver" input open
@@ -6070,15 +6069,24 @@ function renderArchiveResultsPanel(race){
     </div>`;
 }
 
-// Archived full-field standings: always shown in full, beneath the car
-// car tiles, ahead of the info chips and track map, rather than toggled
-// inside Race Overview.
+// Rows always shown while the race page's Final Results / archived Full-Field Standings are collapsed:
+// the top of the overall order, plus our own cars wherever they finished.
+const RESULTS_PREVIEW_ROWS = 5;
+
+// Archived full-field standings, beneath the car tiles, ahead of the info
+// chips and track map. Collapsed by default like the race page's Final
+// Results: top of the order + our cars, the rest behind the expand tile.
 function renderArchiveFullFieldPanel(race){
   const res = race?.archiveResults;
   if (state.archiveLoading || !res?.classification?.length) return "";
+  const raceId = String(race.id);
+  const expanded = state.expandedResultsSections.has(race.id);
+  let hiddenCount = 0;
   const fieldRows = res.classification.map((r,i) => {
     const isOurs = race.cars.some(c=>c.number===r.startNumber);
-    return `<tr style="${isOurs?`background:${T.gold}17;border-left:2px solid ${T.gold};`:""}">
+    const extra = i >= RESULTS_PREVIEW_ROWS && !isOurs;
+    if (extra) hiddenCount++;
+    return `<tr style="${isOurs?`background:${T.gold}17;border-left:2px solid ${T.gold};`:""}"${extra ? ` data-rf-more="1"` : ""}>
       <td class="num" style="white-space:nowrap;">P${i+1}${classPodiumTrophy(r.positionInClass, r.status !== "DNS" && r.numberOfLaps > 0)}</td>
       <td><span class="num">#${esc(r.startNumber)}</span> - <span style="font-weight:600;">${esc(r.name)}</span></td>
       <td class="num">${esc(res.intervals[r.startNumber] ?? "—")}</td>
@@ -6088,7 +6096,7 @@ function renderArchiveFullFieldPanel(race){
     </tr>`;
   }).join("");
   return `
-    <div class="results-panel ff-panel fade-in">
+    <div class="results-panel ff-panel fade-in${expanded ? "" : " rf-collapsed"}" data-results-race="${esc(raceId)}" data-rf-hidden="${hiddenCount}">
       <div style="margin-bottom:12px;"><span class="eyebrow" style="color:${T.gold};">Full-Field Standings</span></div>
       <div class="results-table-wrap">
       <table class="results-table archive-field">
@@ -6096,6 +6104,7 @@ function renderArchiveFullFieldPanel(race){
         <tbody>${fieldRows}</tbody>
       </table>
       </div>
+      ${resultsToggleHtml(raceId, expanded, hiddenCount)}
     </div>`;
 }
 
@@ -6489,10 +6498,6 @@ function classPodiumTrophy(classPos, started = true){
   return `<span style="display:inline-flex;vertical-align:-2px;margin-left:5px;color:${podiumColor(cp)};" title="Class P${cp}">${icon("trophy",13)}</span>`;
 }
 
-// Rows always shown while the race page's Final Results are collapsed:
-// the top of the overall order, plus our own cars wherever they finished.
-const RESULTS_PREVIEW_ROWS = 5;
-
 function renderFinalResultsPanel(race, rows, stopCounts, subtitle){
   const ourNumbers = new Set(race.cars.map(c => c.number));
   // Collapsible on the race page only (a real plan has an id; Home passes
@@ -6545,11 +6550,7 @@ function renderFinalResultsPanel(race, rows, stopCounts, subtitle){
         : ` <span style="color:var(--textFaint);">P${r.class_position}</span>`) : ""}</td>
     </tr>`;
   }).join("");
-  const toggle = collapseId && hiddenCount
-    ? `<div class="rf-toggle" data-act="toggle-results-section" data-race="${esc(collapseId)}" role="button" tabindex="0" aria-expanded="${expanded}">
-        <span class="rf-label">${expanded ? "Collapse results" : `Expand results · ${hiddenCount} more`}</span>
-        <span class="chev" style="display:flex;">${icon(expanded ? "chevronUp" : "chevronDown", 14)}</span>
-      </div>` : "";
+  const toggle = collapseId ? resultsToggleHtml(collapseId, expanded, hiddenCount) : "";
   return `
     <div class="results-panel live-panel fade-in${collapseId && !expanded ? " rf-collapsed" : ""}"${collapseId ? ` data-results-race="${esc(collapseId)}" data-rf-hidden="${hiddenCount}"` : ""}>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;flex-wrap:wrap;">
@@ -7683,7 +7684,7 @@ function carPlanSection(cp, plan, archived){
       ${archived ? `<div class="arch-dash">${archiveCarHeaderBlock(car)}${racePaceBlock(cp)}<div class="arch-split">${raceSummaryBlock(cp)}${pitCycleBlock(car)}</div>${competitorPitTimesPanel(race, car.number)}</div>` : ""}
       ${hasLiveTiming ? liveTimingBlock(car) : ""}
 
-      ${archived ? stintSectionOpen(car, stints, cp) : ""}
+      ${!archived ? `
       <div class="timeline">
         ${stints.map((s,i)=>{
           if (s.removed || s.negligibleFinal) return "";
@@ -7856,7 +7857,7 @@ function carPlanSection(cp, plan, archived){
           </div>`;
         }).join("")}
       </div>` : ""}
-      ${archived ? `</div></div>` : ""}
+      ` : "" /* archived: no Stints section — Driver Seat Time covers it */}
       </div>`}
     </div>`;
 }
@@ -7865,24 +7866,6 @@ function carPlanSection(cp, plan, archived){
 // saved as before (kept for diagnosing the stint process) — flip to true to
 // show it again.
 const SHOW_STINT_ADJUSTMENTS = false;
-
-// Archived tiles: header for the collapsible Stints section. Opens a
-// wrapper that carPlanSection() closes after the adjustment log. Toggled
-// in place (toggleStintSection) rather than through render(), so opening
-// it doesn't jump the page.
-function stintSectionOpen(car, stints, cp){
-  const open = state.expandedStintSections.has(car.id);
-  const n = stints.filter(s => !s.removed && !s.negligibleFinal).length;
-  const adj = SHOW_STINT_ADJUSTMENTS ? (cp.log || []).length : 0;
-  const meta = `${n} stint${n === 1 ? "" : "s"}${adj ? ` · ${adj} adjustment${adj === 1 ? "" : "s"}` : ""}`;
-  return `
-      <div class="stint-section ${open ? "open" : ""}" data-car="${car.id}">
-        <div class="stint-section-head" data-act="toggle-stint-section" data-car="${car.id}" role="button" tabindex="0" aria-expanded="${open}">
-          <span class="fin-label" style="margin:0;">${icon("clock",12)} ${adj ? "Stints &amp; Adjustments" : "Stints"}</span>
-          <span class="meta">${meta}<span class="chev" style="display:flex;">${icon(open ? "chevronUp" : "chevronDown", 16)}</span></span>
-        </div>
-        <div class="stint-section-body">`;
-}
 
 // Archived races, engineers only: collapsible Race Debrief for the race's
 // own session — every Kingpin car plus the class pace chart. Sits between
@@ -7945,7 +7928,17 @@ function toggleDebriefSection(raceId){
   if (open) fillDebriefSection(race.id);
 }
 
-// Race page Final Results: fold / unfold in place (no render, no scroll jump).
+// Expand / collapse tile under a collapsible results table (Final Results,
+// archived Full-Field Standings). Nothing to fold -> no tile.
+function resultsToggleHtml(raceId, expanded, hiddenCount){
+  if (!hiddenCount) return "";
+  return `<div class="rf-toggle" data-act="toggle-results-section" data-race="${esc(raceId)}" role="button" tabindex="0" aria-expanded="${expanded}">
+        <span class="rf-label">${expanded ? "Collapse results" : `Expand results · ${hiddenCount} more`}</span>
+        <span class="chev" style="display:flex;">${icon(expanded ? "chevronUp" : "chevronDown", 14)}</span>
+      </div>`;
+}
+
+// Race page Final Results / archived Full-Field Standings: fold / unfold in place (no render, no scroll jump).
 function toggleResultsSection(raceId){
   const race = state.races.find(r => String(r.id) === String(raceId));
   if (!race) return;
@@ -7961,18 +7954,6 @@ function toggleResultsSection(raceId){
     t.querySelector(".rf-label").textContent = open ? "Collapse results" : `Expand results · ${panel.getAttribute("data-rf-hidden")} more`;
     t.querySelector(".chev").innerHTML = icon(open ? "chevronUp" : "chevronDown", 14);
   });
-}
-
-function toggleStintSection(carId){
-  const open = !state.expandedStintSections.has(carId);
-  if (open) state.expandedStintSections.add(carId); else state.expandedStintSections.delete(carId);
-  const sec = [...document.querySelectorAll(".stint-section")].find(el => el.getAttribute("data-car") === carId);
-  if (!sec){ render(); return; }
-  sec.classList.toggle("open", open);
-  const head = sec.querySelector(".stint-section-head");
-  if (head) head.setAttribute("aria-expanded", String(open));
-  const chev = sec.querySelector(".stint-section-head .chev");
-  if (chev) chev.innerHTML = icon(open ? "chevronUp" : "chevronDown", 16);
 }
 
 function renderConfirmModal(){
@@ -8493,10 +8474,6 @@ async function handleAction(act, el){
       await toggleStintFlag(el.getAttribute("data-car"), +el.getAttribute("data-stint"), el.getAttribute("data-flag"));
       break;
     }
-    case "toggle-stint-section": {
-      toggleStintSection(el.getAttribute("data-car"));
-      break;
-    }
     case "toggle-results-section": {
       toggleResultsSection(el.getAttribute("data-race"));
       break;
@@ -8724,7 +8701,6 @@ async function openRace(race){
   };
   state.finishDrafts = {};
   state.expandedCarPlans = new Set();
-  state.expandedStintSections = new Set();
   state.expandedDebriefSections = new Set();
   state.addingReserve = new Set();
   state.reserveDraft = {};
